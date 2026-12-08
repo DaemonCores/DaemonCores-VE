@@ -8,7 +8,9 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-EnvironmentFile=/etc/compose2bootc/%i.env
+# Optional: a custom CONF_ROOT writes a drop-in with the real path and a
+# COMPOSE2BOOTC_CONF_ROOT= environment; the default path stays loaded here.
+EnvironmentFile=-/etc/compose2bootc/%i.env
 # --promote retags to ${REGISTRY} only when the healthcheck smoke test passes, so a
 # failing rebuild never replaces the last-known-good image.
 ExecStart=/usr/sbin/compose2bootc convert ${COMPOSE} --name %i --base ${BASE} --registry ${REGISTRY} --promote

@@ -30,12 +30,26 @@ set -euo pipefail
 readonly PROG="compose2bootc"
 readonly VERSION="0.1.0"
 readonly DEFAULT_BASE="ghcr.io/daemoncores/debian-bootc:latest"
-# host-side stack data and build contexts
-readonly STATE_ROOT="/var/lib/${PROG}"
-# per-stack rebuild configuration
-readonly CONF_ROOT="/etc/${PROG}"
-# where non-FHS container data is relocated
-readonly FHS_VAR_PREFIX="/var/lib/${PROG}"
+# Host-side roots. They are DEFAULTS: the packaged configuration file
+# (/etc/compose2bootc/compose2bootc.conf) is sourced next, then the
+# COMPOSE2BOOTC_STATE_ROOT / COMPOSE2BOOTC_CONF_ROOT / COMPOSE2BOOTC_VAR_PREFIX
+# environment variables win. A rebuild host points the first two at its
+# persistent volume and keeps the last one (the in-container path) stable.
+#   STATE_ROOT      build contexts and per-stack build data
+#   CONF_ROOT       per-stack environment files (host secrets + rebuild config)
+#   FHS_VAR_PREFIX  in-container path where volume data lives
+STATE_ROOT="/var/lib/${PROG}"
+CONF_ROOT="/etc/${PROG}"
+FHS_VAR_PREFIX="/var/lib/${PROG}"
+# Path inside the image/CT that references the per-stack environment file.
+GUEST_CONF_ROOT="/etc/${PROG}"
+readonly CONF_FILE="${COMPOSE2BOOTC_CONF_FILE:-/etc/${PROG}/${PROG}.conf}"
+# shellcheck source=/dev/null
+[ -r "${CONF_FILE}" ] && . "${CONF_FILE}"
+STATE_ROOT="${COMPOSE2BOOTC_STATE_ROOT:-${STATE_ROOT}}"
+CONF_ROOT="${COMPOSE2BOOTC_CONF_ROOT:-${CONF_ROOT}}"
+FHS_VAR_PREFIX="${COMPOSE2BOOTC_VAR_PREFIX:-${FHS_VAR_PREFIX}}"
+GUEST_CONF_ROOT="${COMPOSE2BOOTC_GUEST_CONF_ROOT:-${GUEST_CONF_ROOT}}"
 
 # Runtime options (overridable by flags).
 VERBOSE=0
@@ -230,7 +244,7 @@ render_context() {
 import json, os, re, sys
 import yaml
 
-compose_path, stack, base, ctx, var_prefix = sys.argv[1:6]
+compose_path, stack, base, ctx, var_prefix, guest_conf = sys.argv[1:7]
 
 # FHS top-level directories acceptable as a container mount target. Anything else
 # (e.g. /config, /data mounted at the root) is flagged for the relocation report.
@@ -448,9 +462,11 @@ for svc, spec in services.items():
             lines.append(f"Environment={e}")
     if _unresolved:
         # Secrets stay OUT of the image: quadlet reads them from a per-host
-        # env file provisioned at CT runtime (/etc/compose2bootc/<stack>.env).
+        # env file provisioned at CT runtime (GUEST_CONF_ROOT/<stack>.env,
+        # /etc/compose2bootc by default). The host path may be elsewhere: the
+        # smoke test maps this guest path back through CONF_ROOT.
         lines.append(f"# unresolved (host env file): " + ", ".join(_unresolved))
-        lines.append(f"EnvironmentFile=/etc/compose2bootc/{stack}.env")
+        lines.append(f"EnvironmentFile={guest_conf}/{stack}.env")
     for v in as_list(spec.get("volumes")):
         host, target, opts, non_fhs, svolid = parse_volume(v, stack, svc, var_prefix, shared)
         suffix = f":{opts}" if opts else ""
@@ -603,7 +619,7 @@ print(json.dumps({"stack": stack, "network": network,
                   "shared_volumes": len(shared), "shared_binds": len(binds)}))
 PYEOF
   python3 "${py}" "${compose}" "${stack}" "${base}" "${ctx}" \
-    "${FHS_VAR_PREFIX}"
+    "${FHS_VAR_PREFIX}" "${GUEST_CONF_ROOT}"
 }
 
 ######################################################################
@@ -811,7 +827,17 @@ do_test() {
       --security-opt apparmor=unconfined
     )
     for _envf in ${_envfs}; do
-      [ -f "${_envf}" ] && args+=(--env-file "${_envf}")
+      # The unit names the GUEST path (GUEST_CONF_ROOT/<stack>.env). On a
+      # rebuild host the secret lives under CONF_ROOT, so map the guest prefix
+      # back to the host root before handing it to podman.
+      _hostf="${_envf}"
+      if [ ! -f "${_hostf}" ] && [ -n "${GUEST_CONF_ROOT}" ]; then
+        case "${_envf}" in
+          "${GUEST_CONF_ROOT}"/*)
+            _hostf="${CONF_ROOT}/${_envf#"${GUEST_CONF_ROOT}"/}" ;;
+        esac
+      fi
+      [ -f "${_hostf}" ] && args+=(--env-file "${_hostf}")
     done
     local _env
     for _env in ${_envs}; do
@@ -822,7 +848,7 @@ do_test() {
     done
     for _v in ${_vols}; do
       _h="${_v%%:*}"
-      case "${_h}" in /var/lib/compose2bootc/*) [ -d "${_h}" ] || mkdir -p "${_h}" ;; esac
+      case "${_h}" in "${FHS_VAR_PREFIX}"/*) [ -d "${_h}" ] || mkdir -p "${_h}" ;; esac
       args+=(-v "${_v}")
     done
     # Only alias the container when the unit names a service; an empty
@@ -923,6 +949,20 @@ COMPOSE=${abs}
 BASE=${BASE}
 REGISTRY=${REGISTRY:-localhost/${stack}:latest}
 EOF
+  # The packaged unit loads /etc/compose2bootc/%i.env and hardcodes that path.
+  # When CONF_ROOT is elsewhere (persistent volume), a drop-in points systemd
+  # at the real file and tells the rebuild process where to read the secrets.
+  local dropin="/etc/systemd/system/${PROG}-rebuild@${stack}.service.d"
+  if [ "${CONF_ROOT}" != "/etc/${PROG}" ]; then
+    install -d "${dropin}"
+    cat >"${dropin}/conf-root.conf" <<EOF
+[Service]
+EnvironmentFile=${CONF_ROOT}/${stack}.env
+Environment=COMPOSE2BOOTC_CONF_ROOT=${CONF_ROOT}
+EOF
+  else
+    rm -f "${dropin}/conf-root.conf"
+  fi
   systemctl daemon-reload
   systemctl enable --now "${PROG}-rebuild@${stack}.timer"
   info "installed and enabled ${PROG}-rebuild@${stack}.timer (every 7 days)"
@@ -1206,4 +1246,8 @@ main() {
   esac
 }
 
-main "$@"
+# Run only when executed directly: sourcing the file (tests) loads the helpers
+# and the resolved host roots without dispatching a subcommand.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

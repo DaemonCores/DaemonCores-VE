@@ -47,9 +47,11 @@
 #         vzdump/move/quota/UI). `migrate` moves legacy binds.
 #       - vztmpl seed templates = $TEMPLATE_STORAGE:vztmpl/<stack>.tar.gz
 #         (resolved the same way), uploaded through the storage API by `publish`.
-#     * The per-CT composefs sysroot lives INSIDE the rootfs volume, under
-#       pvect-ostree/sysroot: it is a rebuildable image of what `deploy`
-#       staged, re-pullable and jetable — never host state.
+#     * The composefs sysroot is rebuildable image state. By default it lives
+#       INSIDE the rootfs volume (pvect-ostree/sysroot) and dies with the CT;
+#       SYSROOT can point at one shared host directory (a fast disk) where
+#       every CT of an image shares the deployment, each carrying only its
+#       composefs view and writable layers.
 #     * The rootfs is the composefs view of the deployment, mounted with
 #       `mount.composefs -o idmap=<userns>` so a file owned by root on-disk
 #       shows up as the id-mapped range on the host and, through the
@@ -94,9 +96,13 @@ readonly CONF=/etc/pvect-ostree/pvect-ostree.conf
 readonly PROG=${0##*/}
 
 # --- Defaults (overridden by CONF) ------------------------------------------
-# Per-CT composefs sysroot: every staged deployment lives INSIDE the CT's own
-# rootfs volume, under <rootfs>/pvect-ostree/sysroot — it is re-pullable and
-# jetable (publish re-deploy rebuilds it), never host state.
+# Shared ostree sysroot root. Empty (default) keeps the historical layout: a
+# per-CT composefs sysroot INSIDE each rootfs volume, under
+# <rootfs>/pvect-ostree/sysroot (re-pullable and jetable). Set it to a host
+# directory (for example a fast, non-redundant disk) to keep ONE ostree repo
+# and its deployments there, shared by every CT of an image (same stateroot):
+# a CT then carries only its composefs view (rootfs volume) and its writable
+# layers. Destroy keeps the shared stateroot while another CT still uses it.
 SYSROOT=
 STATE_DIR=/var/lib/pvect-ostree/cts # per-CT registry ($STATE_DIR/<vmid>.env)
 # Storage targets are resolved at runtime (resolve_default_storages, below)
@@ -113,8 +119,16 @@ COMPOSE_DIR=/var/lib/pvect-ostree/compose # recorded compose sources per stack
 # Stack-side home of the compose sources (the directory compose2bootc builds
 # in). `publish` drops <stack>.payload.env beside the source here as well, so a
 # stack and its build metadata are visible without knowing pvect-ostree's own
-# bookkeeping directory.
+# bookkeeping directory. It is passed to compose2bootc as
+# COMPOSE2BOOTC_STATE_ROOT, so both tools read the same persistent volume.
 STACKS_DIR=/var/lib/compose2bootc
+# Host directory holding the per-stack environment files (compose secrets and
+# the rebuild configuration). They are delivered into each CT's writable /etc
+# at COMPOSE_GUEST_ENV_DIR (mode 0600), so the quadlet EnvironmentFile= path
+# stays stable while the host store can live on a persistent volume. Keep the
+# pair consistent with compose2bootc.conf (CONF_ROOT, GUEST_CONF_ROOT).
+COMPOSE_ENV_DIR=/etc/compose2bootc
+COMPOSE_GUEST_ENV_DIR=/etc/compose2bootc
 # Writable per-CT layer volumes (/etc, /var, /usr/lib/bootc) allocated on the
 # PVE storage API when a CT is created or migrated — never host binds.
 MP_ETC_SIZE=1   # GB (writable /etc volume)
@@ -208,7 +222,7 @@ need_podman() {
 #######################################
 need_tools() {
   local t
-  for t in ostree mount.composefs pct pvesm unshare; do
+  for t in ostree mount.composefs pct pvesm unshare findmnt; do
     command -v "$t" >/dev/null 2>&1 || die "missing required tool: $t"
   done
 }
@@ -510,6 +524,74 @@ reg_load() {
 }
 
 #######################################
+# True when a registry entry other than the given container records the same
+# stateroot (the shared-sysroot reference count).
+# Globals:
+#   REG_DIR
+# Arguments:
+#   $1 - stateroot
+#   $2 - vmid to exclude
+#   $3 - registry directory (default: REG_DIR; tests pass a private one)
+# Returns:
+#   0 when at least one other CT uses the stateroot, 1 otherwise.
+#######################################
+stateroot_used_by_others() {
+  local stateroot=$1 vmid=$2 regdir=${3:-$REG_DIR} f other
+  shopt -s nullglob
+  for f in "$regdir"/*.env; do
+    [[ $f == "$regdir/$vmid.env" ]] && continue
+    other=$( . "$f" >/dev/null 2>&1; printf '%s' "${STATEROOT:-}" )
+    if [[ $other == "$stateroot" ]]; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+#######################################
+# Deliver a stack's host environment file (secrets + rebuild settings) into the
+# CT's writable /etc, at COMPOSE_GUEST_ENV_DIR.
+#
+# The host store (COMPOSE_ENV_DIR) may live on a persistent volume; the guest
+# path stays the one the generated quadlets reference (EnvironmentFile=). The
+# file is re-delivered at every mount so the persistent source stays the only
+# source of truth, and it keeps mode 0600.
+# Globals:
+#   COMPOSE_ENV_DIR, COMPOSE_GUEST_ENV_DIR, UID_BASE
+# Arguments:
+#   $1 - vmid
+#   $2 - seeded /etc directory (host path of the writable layer)
+#   $3 - registry file (default: REG_DIR/<vmid>.env; tests pass a private one)
+# Outputs:
+#   Warning when the guest path is not inside /etc; error via die() on a copy
+#   failure.
+#######################################
+seed_compose_env() {
+  local vmid=$1 etc_run=$2 reg=${3:-$(reg_file "$1")}
+  local compose stack src rel dest
+  [[ -r $reg ]] || return 0
+  compose=$( . "$reg" >/dev/null 2>&1; printf '%s' "${COMPOSE:-}" )
+  [[ -n $compose ]] || return 0
+  stack=$(basename "$(dirname "$compose")")
+  [[ -n $stack && $stack != . ]] || return 0
+  src="$COMPOSE_ENV_DIR/$stack.env"
+  [[ -r $src ]] || return 0
+  # Only the writable /etc layer is seeded here; a guest path elsewhere would
+  # need another volume and is a configuration error.
+  rel=${COMPOSE_GUEST_ENV_DIR#/etc/}
+  if [[ $rel == "$COMPOSE_GUEST_ENV_DIR" ]]; then
+    warn "COMPOSE_GUEST_ENV_DIR must be under /etc to be seeded into the CT: $COMPOSE_GUEST_ENV_DIR"
+    return 0
+  fi
+  dest="$etc_run/$rel/$stack.env"
+  mkdir -p "$(dirname "$dest")"
+  install -m 0600 -o "$UID_BASE" -g "$UID_BASE" "$src" "$dest" \
+    || die "cannot deliver the env file for stack $stack into $dest"
+}
+
+#######################################
 # Write the registry entry for a container.
 # Globals:
 #   REG_DIR
@@ -665,16 +747,55 @@ mp_vol_path() {
 }
 
 #######################################
-# Print the per-CT composefs sysroot, hosted INSIDE the CT rootfs volume
-# (subfolder pvect-ostree/ — re-pullable, jetable, never host state).
+# Print the ostree sysroot used by a container.
+#
+# SYSROOT set: one shared host sysroot for every CT (the deployment belongs to
+# the stateroot/image, not to the container). SYSROOT empty: the historical
+# per-CT sysroot INSIDE the rootfs volume (re-pullable, jetable).
 # Globals:
-#   None
+#   SYSROOT
 # Arguments:
 #   $1 - vmid
 # Outputs:
 #   Sysroot path on stdout.
 #######################################
-ct_sysroot() { echo "$(subvol_path "$1")/pvect-ostree/sysroot"; }
+ct_sysroot() {
+  if [[ -n ${SYSROOT:-} ]]; then
+    echo "$SYSROOT"
+    return 0
+  fi
+  echo "$(subvol_path "$1")/pvect-ostree/sysroot"
+}
+
+#######################################
+# Derive the stateroot shared by every CT of an image when SYSROOT is shared.
+#
+# The image reference is the identity: registry/path/tag is sanitised to the
+# ostree stateroot alphabet ([A-Za-z0-9._-]). With SYSROOT empty the historical
+# per-CT stateroot (ct<vmid>) is kept; callers that adopt a renamed stateroot
+# record it in the registry and never call this again.
+# Globals:
+#   SYSROOT
+# Arguments:
+#   $1 - image reference (may carry a tag or a digest)
+#   $2 - vmid, used by the legacy layout
+# Outputs:
+#   Stateroot name on stdout.
+#######################################
+stateroot_for_image() {
+  local imgref=$1 vmid=$2 name
+  if [[ -z ${SYSROOT:-} ]]; then
+    echo "ct$vmid"
+    return 0
+  fi
+  # Strip the digest and the tag: the same image tag/digest pair maps to the
+  # same deployment. Keep registry and path so two registries never collide.
+  name=${imgref%%@*}
+  name=${name%%:*}
+  name=$(printf '%s' "$name" | sed 's#[^A-Za-z0-9._-]#-#g; s#^-*##; s#-*$##')
+  [[ -n $name ]] || name="image-$vmid"
+  echo "$name"
+}
 
 #######################################
 # Shadow /usr/lib/bootc with a writable copy plus the storage/ directory.
@@ -849,11 +970,32 @@ build_writable_layers() {
       >"$etc_run/containers/policy.json"
   fi
   chown -R "$UID_BASE:$UID_BASE" "$etc_run" "$var_run"
+  # Secrets live on the persistent host store, never in the image: deliver the
+  # stack env file into the writable /etc at the path the quadlets reference.
+  seed_compose_env "$vmid" "$etc_run"
   # mp2 (bootc shadow) stages itself; release the mp0/mp1 loops afterwards so
   # a die() inside build_bootc_shadow leaves them inspectable for the audit.
   build_bootc_shadow "$vmid" "$deploy"
   unstage_mp_dir "$var_stage"
   unstage_mp_dir "$etc_stage"
+}
+
+#######################################
+# True when a composefs view is already mounted ON the given directory.
+#
+# A bare `mountpoint -q "$root"` is not enough: on a zfspool storage the CT
+# rootfs dataset is itself a mountpoint, so the test returned success while the
+# container booted the allocation template and the log claimed the view was
+# mounted. Ask the kernel for the filesystem mounted exactly at that path.
+# Arguments:
+#   $1 - candidate mountpoint
+# Returns:
+#   0 only when that path carries a composefs mount.
+#######################################
+composefs_mounted() {
+  local dir=$1 fstype
+  fstype=$(findmnt -rn -M "$dir" -o FSTYPE 2>/dev/null) || return 1
+  [[ $fstype == composefs ]]
 }
 
 #######################################
@@ -877,13 +1019,13 @@ mount_rootfs() {
   # shellcheck disable=SC2153
   root=$(subvol_path "$vmid")
   [[ -d $root ]] || die "rootfs subvol missing: $root (was the CT created?)"
-  # The per-CT sysroot lives inside the rootfs volume (re-pullable, jetable).
-  sysroot="$root/pvect-ostree/sysroot"
+  # Shared host sysroot when configured, else the per-CT one inside the volume.
+  sysroot=$(ct_sysroot "$vmid")
   deploy=$(deploy_path "$STATEROOT" "$sysroot")
   [[ -n $deploy ]] || die "no deployment for CT $vmid (stateroot $STATEROOT)"
 
-  if mountpoint -q "$root"; then
-    return 0 # already mounted (e.g. CT already running)
+  if composefs_mounted "$root"; then
+    return 0 # the view itself is already in place (e.g. CT already running)
   fi
 
   # Stage the writable /etc + /var + bootc layers into the PVE mp volumes.
@@ -1101,12 +1243,12 @@ deployment_write() {
 }
 
 #######################################
-# Deploy an image to a stateroot inside a CT's own sysroot.
+# Deploy an image to a stateroot in the configured sysroot.
 #
 # Reimplemented for libostree 2026.x without the `ostree container` builtins
-# (voie (c)): flatten the OCI image with podman, commit the tree into the CT
-# sysroot repo (hosted INSIDE the rootfs volume), then assemble the stateroot
-# deployment by hand (deployment_write). The kernel-free layout rule applies:
+# (voie (c)): flatten the OCI image with podman, commit the tree into the
+# sysroot repo (per-CT by default, shared when SYSROOT is set), then assemble
+# the stateroot deployment by hand (deployment_write). The kernel-free layout rule applies:
 # nothing here invokes `ostree admin deploy` (it refuses trees without a
 # kernel).
 # Globals:
@@ -1154,6 +1296,14 @@ cmd_deploy() {
     || die "ostree commit failed"
   rm -rf "$work"
 
+  # A shared sysroot already carrying this exact commit (a second CT of the
+  # same image) reuses the deployment instead of shifting a duplicate in.
+  local existing
+  existing=$(deploy_path "$stateroot" "$sysroot")
+  if [[ -n $existing && $(basename "$existing") == "$commit.0" ]]; then
+    info "deployment already present for stateroot $stateroot: $existing"
+    return 0
+  fi
   info "deploying $imgref -> stateroot $stateroot (deployment_write)"
   deployment_write "$sysroot" "$stateroot" "$commit" "$imgref"
   deploy=$(deploy_path "$stateroot" "$sysroot")
@@ -1269,7 +1419,8 @@ cmd_create() {
     "${pct_opts[@]}" \
     || die "pct create failed"
 
-  local stateroot="ct$vmid"
+  local stateroot
+  stateroot=$(stateroot_for_image "$imgref" "$vmid")
   reg_write "$vmid" "$stateroot" "$imgref"
   cmd_deploy "$imgref" "$stateroot" "$(ct_sysroot "$vmid")"
 
@@ -1479,10 +1630,11 @@ cmd_list() {
 
 #######################################
 # Stop, unmount, destroy and de-register a container, then purge the ostree
-# stateroot (branch ref + deployment tree): a destroy that left the sysroot
-# half-populated made renames a manual sweep. The per-CT sysroot lives inside
-# the rootfs volume, so it goes away with the volume itself; pct destroy
-# --purge frees the rootfs and the writable-layer mp volumes.
+# stateroot (branch ref + deployment tree) when no other CT still uses it. The
+# per-CT sysroot lives inside the rootfs volume, so it goes away with the
+# volume itself; a shared SYSROOT deployment is reference-counted through the
+# registry. pct destroy --purge frees the rootfs and the writable-layer mp
+# volumes.
 # Globals:
 #   PROG, STATE_DIR
 # Arguments:
@@ -1513,9 +1665,17 @@ cmd_destroy() {
     sysroot=$(ct_sysroot "$vmid")
   fi
   if [[ -n ${sysroot:-} ]]; then
-    ostree refs --repo="$sysroot/ostree/repo" --delete "ostree/$stateroot" \
-      2>/dev/null || true
-    rm -rf "$sysroot/ostree/deploy/$stateroot"
+    # A shared sysroot holds one deployment per stateroot/image, used by every
+    # CT of that image: destroying one container must never remove objects the
+    # others still mount. The legacy per-CT sysroot dies with its own volume.
+    if [[ -n ${SYSROOT:-} ]] \
+      && stateroot_used_by_others "$stateroot" "$vmid"; then
+      info "stateroot $stateroot is shared: deployment kept for the other CTs"
+    else
+      ostree refs --repo="$sysroot/ostree/repo" --delete "ostree/$stateroot" \
+        2>/dev/null || true
+      rm -rf "$sysroot/ostree/deploy/$stateroot"
+    fi
   fi
   pct destroy "$vmid" --purge 2>/dev/null
   rm -f "$(reg_file "$vmid")"
@@ -1586,7 +1746,13 @@ cmd_build() {
   [[ $NO_TEST -eq 1 ]] && no_test_flags=(--no-test)
   # stdout stays reserved for the image reference; narration goes to stderr.
   echo "$PROG: building stack $STACK (compose2bootc: transpile, build, lint, smoke test)" >&2
-  compose2bootc convert "$compose" --name "$STACK" --registry "$imgref" --keep \
+  # Both tools must agree on the persistent roots: the compose sources/build
+  # contexts (STACKS_DIR) and the host secret/rebuild env files (COMPOSE_ENV_DIR).
+  mkdir -p "$STACKS_DIR"
+  COMPOSE2BOOTC_STATE_ROOT="$STACKS_DIR" \
+  COMPOSE2BOOTC_CONF_ROOT="$COMPOSE_ENV_DIR" \
+  COMPOSE2BOOTC_GUEST_CONF_ROOT="$COMPOSE_GUEST_ENV_DIR" \
+    compose2bootc convert "$compose" --name "$STACK" --registry "$imgref" --keep \
     "${no_test_flags[@]}" \
     >/dev/null \
     || die "compose2bootc build failed (smoke test not passed; image not published)"
@@ -1634,7 +1800,10 @@ cmd_publish() {
 
   if [[ $WITH_TIMER -eq 1 ]]; then
     info "installing the 7-day rebuild timer for $STACK"
-    compose2bootc install-timer "$compose" --name "$STACK" || \
+    COMPOSE2BOOTC_STATE_ROOT="$STACKS_DIR" \
+    COMPOSE2BOOTC_CONF_ROOT="$COMPOSE_ENV_DIR" \
+    COMPOSE2BOOTC_GUEST_CONF_ROOT="$COMPOSE_GUEST_ENV_DIR" \
+      compose2bootc install-timer "$compose" --name "$STACK" || \
       warn "could not install the rebuild timer"
   fi
 
@@ -1682,8 +1851,8 @@ EOF
   mkdir -p "$STACKS_DIR/$STACK"
   cp "$tmp/pvect-ostree/payload.env" "$STACKS_DIR/$STACK/$STACK.payload.env"
   # Keep the relocation report beside the compose source when compose2bootc
-  # wrote one.
-  cp "/var/lib/compose2bootc/$STACK/context/RELOCATIONS.txt" \
+  # wrote one. It lives in the configured build root, never a frozen path.
+  cp "$STACKS_DIR/$STACK/context/RELOCATIONS.txt" \
     "$COMPOSE_DIR/$STACK/$STACK.RELOCATIONS.txt" 2>/dev/null \
     || warn "no RELOCATIONS.txt found (kept report absent)"
   rm -rf "$tmp"
@@ -1777,8 +1946,10 @@ cmd_adopt() {
   imgref=${IMGREF:-$imgref}
   compose=${COMPOSE:-$compose}
   info "adopting CT $vmid from seed template (stack ${stack:-?}, image $imgref)"
-  cmd_deploy "$imgref" "ct$vmid" "$(ct_sysroot "$vmid")"
-  reg_write "$vmid" "ct$vmid" "$imgref" "${compose:-}"
+  local stateroot
+  stateroot=$(stateroot_for_image "$imgref" "$vmid")
+  cmd_deploy "$imgref" "$stateroot" "$(ct_sysroot "$vmid")"
+  reg_write "$vmid" "$stateroot" "$imgref" "${compose:-}"
   normalise_conf "$vmid"
   mount_rootfs "$vmid"
   info "CT $vmid adopted; start it from the Web UI or: pct start $vmid"
@@ -1801,7 +1972,7 @@ mount_guest_tree() {
   [[ -d $base/cfs-store ]] \
     || die "no digest store for guest $vmid ($base/cfs-store missing)"
   pin_userns
-  if mountpoint -q "$root"; then
+  if composefs_mounted "$root"; then
     return 0
   fi
   # The volume may hold leftover content from a failed deploy; clear it so the

@@ -7,7 +7,8 @@ Documentation=https://github.com/DaemonCores/DaemonCores-VE
 After=pve-cluster.service
 Wants=pve-cluster.service
 Before=pve-guests.service
-ConditionPathExists=/var/lib/pvect-ostree/cts
+# No ConditionPathExists on the registry: STATE_DIR is configurable, and
+# remount-all already no-ops on an empty registry.
 
 [Service]
 Type=oneshot

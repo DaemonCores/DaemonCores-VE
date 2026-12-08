@@ -3,7 +3,19 @@ set -e
 
 case "$1" in
   configure | triggered)
-    install -d -m 0755 /etc/compose2bootc /var/lib/compose2bootc
+    conf=/etc/compose2bootc
+    state=/var/lib/compose2bootc
+    # A pre-seeded conffile (persistent volume already mounted) decides the
+    # roots; environment overrides stay available for image builds.
+    if [ -r /etc/compose2bootc/compose2bootc.conf ]; then
+      # shellcheck source=/dev/null
+      . /etc/compose2bootc/compose2bootc.conf
+      conf="${CONF_ROOT:-$conf}"
+      state="${STATE_ROOT:-$state}"
+    fi
+    conf="${COMPOSE2BOOTC_CONF_ROOT:-$conf}"
+    state="${COMPOSE2BOOTC_STATE_ROOT:-$state}"
+    install -d -m 0755 "$conf" "$state"
     # Per-stack timers are enabled on demand by `compose2bootc install-timer`.
     ;;
 esac
