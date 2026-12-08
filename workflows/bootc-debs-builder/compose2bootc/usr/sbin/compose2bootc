@@ -1609,6 +1609,23 @@ RUN rm -rf /usr/lib/modules /lib/modules /usr/lib/locale \\
 {RULE}
 RUN bootc container lint
 """
+# The deployed rootfs is read-only: pct cannot create the target of a bind
+# mount at start, so the image carries every bind host directory that does not
+# sit on a writable layer or a runtime filesystem.
+WRITABLE = ("etc", "var", "usr", "run", "tmp", "dev", "proc", "sys")
+mount_points = sorted(
+    d for d in {os.path.normpath(h) for h in host_dirs} | {
+        os.path.normpath(b[3]) for b in binds}
+    if os.path.isabs(d) and d.split("/")[1] not in WRITABLE + ("",)
+    and not os.path.isfile(d))
+if mount_points:
+    mkdirs = " \\\n    && ".join(
+        f'mkdir -p "$(realpath -m {shlex.quote(d)})"' for d in mount_points)
+    cf = cf.replace(
+        f"{RULE}\n# Lint (mirrors",
+        f"{RULE}\n# Mount points of the bind host paths\n{RULE}\nRUN {mkdirs}\n\n"
+        f"{RULE}\n# Lint (mirrors")
+
 with open(os.path.join(ctx, "Containerfile"), "w") as fh:
     fh.write(cf)
 

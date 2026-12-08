@@ -5,6 +5,8 @@
 # Usage:
 #   pvect-ostree deploy   <image-ref> <stateroot> <vmid>
 #   pvect-ostree create   <vmid> <image-ref> [--rootfs-storage S]
+#                         [--no-load-images] (create otherwise starts the CT
+#                         to load the stack images, then shuts it down)
 #                         [--mp0-storage S] [--mp1-storage S]
 #                         [--mp2-storage S] [pct-option ...]
 #   pvect-ostree update   <vmid> [<image-ref>]
@@ -21,6 +23,9 @@
 #   pvect-ostree templates [<name>]
 #   pvect-ostree refresh  <vmid>
 #   pvect-ostree adopt    <vmid>
+#   pvect-ostree redeploy [--no-test] [<vmid>...]
+#                         (fresh host: rebuild images and recreate CTs)
+#   pvect-ostree load-images <vmid>
 #
 #   Bootc guests (the `bootc` PVE guest type, no /etc/pve/lxc conf): the same
 #   deployment machinery driven by an explicit rootfs directory instead of a
@@ -92,7 +97,7 @@
 
 set -uo pipefail
 
-readonly CONF=/etc/pvect-ostree/pvect-ostree.conf
+readonly CONF=${PVECT_CONF:-/etc/pvect-ostree/pvect-ostree.conf} # override: tests
 readonly PROG=${0##*/}
 
 # --- Defaults (overridden by CONF) ------------------------------------------
@@ -151,6 +156,8 @@ TEMPLATE_DIR=${TEMPLATE_DIR:-$SYSROOT/vztmpl}
 COMPOSE_DIR=${COMPOSE_DIR:-/var/lib/pvect-ostree/compose}
 
 readonly REG_DIR="$STATE_DIR" # per-CT registry: $REG_DIR/<vmid>.env
+LXC_CONF_DIR=${PVECT_LXC_CONF_DIR:-/etc/pve/lxc}
+LOAD_TIMEOUT=${LOAD_TIMEOUT:-120} # seconds to wait for the guest service manager
 
 #######################################
 # Print an error message and exit non-zero.
@@ -614,6 +621,308 @@ EOF
 }
 
 #######################################
+# Record how to recreate a container: its pct options, network and mount
+# volumes, read from the live config so later `pct set` edits are kept.
+# $REG_DIR/<vmid>.pct holds NUL-separated `create` arguments.
+# Globals:
+#   REG_DIR, LXC_CONF_DIR
+# Arguments:
+#   $1 - vmid
+# Returns:
+#   0 when recorded or when there is no pct config (bootc guests), 1 otherwise.
+#######################################
+record_pct() {
+  local vmid=$1 conf="$LXC_CONF_DIR/$1.conf"
+  [[ -f $conf ]] || return 0
+  mkdir -p "$REG_DIR"
+  python3 - "$conf" "$REG_DIR/$vmid.pct" <<'PY'
+import math, os, re, sys, urllib.parse
+
+conf, out = sys.argv[1:3]
+LAYERS = {"/etc": "mp0", "/var": "mp1", "/usr/lib/bootc": "mp2"}
+# Re-created by `create` itself, or runtime state of the old container.
+SKIP = {"arch", "ostype", "digest", "lock", "parent", "snaptime", "template",
+        "vmgenid"}
+# Lines normalise_conf writes on every create.
+OWN_LXC = ("sys/module/apparmor/parameters/enabled", "tmpfs run tmpfs",
+           "tmpfs tmp tmpfs")
+args, notes = [], []
+
+def gigabytes(opts, key):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", opts.get("size", ""))
+    if not m:
+        sys.exit(f"{conf}: {key}: volume without a usable size")
+    scale = {"": 1 / 2**30, "K": 1 / 2**20, "M": 1 / 2**10, "G": 1, "T": 2**10}
+    return max(1, math.ceil(float(m[1]) * scale[m[2]]))
+
+with open(conf) as fh:
+    for line in fh.read().splitlines():
+        if line.startswith("["):          # snapshot / pending sections
+            break
+        if line.startswith("#"):
+            notes.append(urllib.parse.unquote(line[1:]))
+            continue
+        key, sep, value = line.partition(":")
+        value = value.strip()
+        if not sep or key in SKIP or key.startswith("unused"):
+            continue
+        if key.startswith("lxc."):
+            if not any(own in value for own in OWN_LXC):
+                args.append(f"--lxc-line={key}: {value}")
+            continue
+        source, *rest = value.split(",")
+        opts = dict(o.split("=", 1) for o in rest if "=" in o)
+        if key == "rootfs":
+            args.append(f"--rootfs-storage={source.split(':')[0]}")
+            continue
+        if re.fullmatch(r"mp\d+", key):
+            slot = LAYERS.get(opts.get("mp", ""))
+            if slot:
+                if not source.startswith("/"):
+                    args.append(f"--{slot}-storage={source.split(':')[0]}")
+                    args.append(f"--{slot}-size={gigabytes(opts, key)}")
+                continue
+            if not source.startswith("/"):
+                new = f"{source.split(':')[0]}:{gigabytes(opts, key)}"
+                value = ",".join([new] + [o for o in rest
+                                          if not o.startswith("size=")])
+        # `create` hands these two devices to every container itself.
+        if re.fullmatch(r"dev\d+", key) and \
+                source.removeprefix("path=") in ("/dev/fuse", "/dev/net/tun"):
+            continue
+        args += [f"--{key}", value]
+if notes:
+    args += ["--description", "\n".join(notes)]
+tmp = out + ".new"
+with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+    fh.write("".join(a + "\0" for a in args))
+os.replace(tmp, out)
+PY
+}
+
+#######################################
+# True when the pct option list already sets the given key.
+# Arguments:
+#   $1 - option name without dashes
+#   $2+ - pct options
+#######################################
+has_pct_opt() {
+  local key=$1 a
+  shift
+  for a in "$@"; do
+    [[ $a == "--$key" || $a == "-$key" || $a == "--$key="* ]] && return 0
+  done
+  return 1
+}
+
+#######################################
+# Print the recorded compose source matching a locally built image, if any.
+# Globals:
+#   COMPOSE_DIR
+# Arguments:
+#   $1 - image reference
+#######################################
+compose_for_image() {
+  local name=${1#localhost/}
+  [[ $1 == localhost/* ]] || return 0
+  name=${name%%@*}
+  name=${name%%:*}
+  [[ -f $COMPOSE_DIR/$name/docker-compose.yml ]] || return 0
+  echo "$COMPOSE_DIR/$name/docker-compose.yml"
+}
+
+#######################################
+# Print "<uid> <service> <image>" for every container unit of a built stack.
+# uid is "-" for rootful system units.
+# Globals:
+#   STACKS_DIR
+# Arguments:
+#   $1 - stack name
+#######################################
+stack_units() {
+  local dir="$STACKS_DIR/$1/context/systemd" f uid image
+  for f in "$dir"/*.container "$dir"/users/*/*.container; do
+    [[ -f $f ]] || continue
+    uid=-
+    [[ $f == "$dir"/users/* ]] && uid=$(basename "$(dirname "$f")")
+    image=$(sed -n 's/^Image=//p' "$f" | head -n 1)
+    [[ -n $image ]] && echo "$uid $(basename "$f" .container) $image"
+  done
+}
+
+#######################################
+# Wait until a command succeeds inside a container.
+# Globals:
+#   LOAD_TIMEOUT
+# Arguments:
+#   $1 - vmid
+#   $2+ - command
+#######################################
+guest_wait() {
+  local vmid=$1 left=$LOAD_TIMEOUT
+  shift
+  until pct exec "$vmid" -- "$@" >/dev/null 2>&1; do
+    ((left-- > 0)) || die "CT $vmid: timed out waiting for: $*"
+    sleep 1
+  done
+}
+
+#######################################
+# Copy the images of a stack into the store its services read (the service
+# account's own store when rootless), then start those services.
+# Arguments:
+#   $1 - vmid (running)
+#   $2 - stack_units output
+#######################################
+push_images() {
+  local vmid=$1 units=$2 uid svc image entry name home
+  local -a run ctl
+  while read -r uid svc image; do
+    run=(pct exec "$vmid" --)
+    ctl=(systemctl)
+    if [[ $uid == - ]]; then
+      guest_wait "$vmid" test -d /run/systemd/system
+    else
+      guest_wait "$vmid" test -S "/run/user/$uid/bus"
+      entry=$(pct exec "$vmid" -- getent passwd "$uid" </dev/null) \
+        || die "CT $vmid has no account with uid $uid"
+      IFS=: read -r name _ _ _ _ home _ <<<"$entry"
+      run+=(runuser -u "$name" -- env "HOME=$home" "XDG_RUNTIME_DIR=/run/user/$uid")
+      ctl+=(--user)
+    fi
+    info "loading $image into CT $vmid"
+    podman save "$image" | "${run[@]}" podman load
+    [[ ${PIPESTATUS[*]} == "0 0" ]] || die "cannot load $image into CT $vmid"
+    "${run[@]}" "${ctl[@]}" daemon-reload </dev/null \
+      && "${run[@]}" "${ctl[@]}" reset-failed </dev/null \
+      && "${run[@]}" "${ctl[@]}" start "$svc.service" </dev/null \
+      || die "CT $vmid: service $svc did not start"
+  done <<<"$units"
+}
+
+#######################################
+# Load a stack's application images into a container. A stopped container is
+# started for the transfer and shut down again afterwards.
+# Arguments:
+#   $1 - vmid
+# Returns:
+#   Exits 1 when an image is unavailable or cannot be loaded.
+#######################################
+cmd_load_images() {
+  local vmid=${1:?usage: $PROG load-images <vmid>}
+  need_root
+  need_podman
+  local compose stack units image started=0 rc=0
+  compose=$( reg_load "$vmid"; printf '%s' "${COMPOSE:-}" ) || exit 1
+  [[ -n $compose ]] || die "CT $vmid has no recorded compose source"
+  stack=$(basename "$(dirname "$compose")")
+  units=$(stack_units "$stack")
+  [[ -n $units ]] \
+    || die "no built container units for stack $stack under $STACKS_DIR (build it first)"
+  while read -r _ _ image; do
+    podman image exists "$image" </dev/null || podman pull "$image" </dev/null >&2 \
+      || die "image $image is neither on this host nor pullable"
+  done <<<"$units"
+  if [[ "$(pct status "$vmid")" != *running* ]]; then
+    pct start "$vmid" || die "cannot start CT $vmid to load its images"
+    started=1
+  fi
+  (push_images "$vmid" "$units") || rc=1
+  if ((started)); then
+    pct shutdown "$vmid" --timeout 60 || die "CT $vmid did not shut down"
+  fi
+  return "$rc"
+}
+
+#######################################
+# Recreate one registered container that does not exist on this host.
+# Globals:
+#   REG_DIR, built (stacks already rebuilt by this run)
+# Arguments:
+#   $1 - vmid
+#######################################
+redeploy_one() {
+  local vmid=$1 imgref compose stack record="$REG_DIR/$1.pct"
+  local -a create_args
+  imgref=$( reg_load "$vmid"; printf '%s' "${IMGREF:-}" ) || exit 1
+  compose=$( reg_load "$vmid"; printf '%s' "${COMPOSE:-}" )
+  [[ -r $record ]] \
+    || die "CT $vmid: no recorded pct options ($record); refusing to guess its network and volumes"
+  mapfile -d '' -t create_args <"$record"
+  if [[ -n $compose ]]; then
+    [[ -f $compose ]] || die "CT $vmid: compose source missing: $compose"
+    create_args+=("--compose=$compose")
+  elif [[ $imgref == localhost/* ]]; then
+    die "CT $vmid: local image $imgref has no recorded compose source"
+  fi
+  cmd_create "$vmid" "$imgref" "${create_args[@]}"
+  if grep -qx 'onboot: 1' "$LXC_CONF_DIR/$vmid.conf"; then
+    pct start "$vmid" || die "CT $vmid recreated but did not start"
+  fi
+}
+
+#######################################
+# Rebuild images, templates and containers from the persistent sources.
+# Existing containers are left untouched. /var data is not restored.
+# Application images with a build: entry are built when missing, and the
+# rebuild timer of every rebuilt stack that had one is installed again.
+# Globals:
+#   REG_DIR, LXC_CONF_DIR, NO_TEST
+# Arguments:
+#   [--no-test] [<vmid>...]   default: every registered container
+# Returns:
+#   1 when any container could not be rebuilt.
+#######################################
+cmd_redeploy() {
+  local -a vmids=() failed=()
+  local f vmid compose stack
+  local -A built=()
+  while (($#)); do
+    case $1 in
+      --no-test) NO_TEST=1 ;;
+      *[!0-9]* | '') die "usage: $PROG redeploy [--no-test] [<vmid>...]" ;;
+      *) vmids+=("$1") ;;
+    esac
+    shift
+  done
+  need_root
+  need_tools
+  if ((${#vmids[@]} == 0)); then
+    for f in "$REG_DIR"/*.env; do
+      [[ -f $f ]] && vmids+=("$(basename "$f" .env)")
+    done
+  fi
+  ((${#vmids[@]})) || die "no registered container under $REG_DIR"
+  for vmid in "${vmids[@]}"; do
+    if [[ -f $LXC_CONF_DIR/$vmid.conf ]]; then
+      info "CT $vmid already exists: left untouched"
+      continue
+    fi
+    compose=$( reg_load "$vmid"; printf '%s' "${COMPOSE:-}" ) \
+      || { failed+=("$vmid"); continue; }
+    if [[ -n $compose && -f $compose ]]; then
+      stack=$(basename "$(dirname "$compose")")
+      if [[ -z ${built[$stack]:-} ]]; then
+        if (build_app_images "$compose" && cmd_publish "$compose" --name "$stack"); then
+          built[$stack]=ok
+          reinstall_timer "$compose" "$stack" || failed+=("timer:$stack")
+        else
+          built[$stack]=failed
+        fi
+      fi
+      if [[ ${built[$stack]} != ok ]]; then
+        failed+=("$vmid")
+        continue
+      fi
+    fi
+    (redeploy_one "$vmid") || failed+=("$vmid")
+  done
+  info "not restored: the content of /var (mp1) and of every PVE-allocated volume; they are new and empty"
+  ((${#failed[@]} == 0)) || die "redeploy failed for: ${failed[*]}"
+  info "redeploy complete"
+}
+
+#######################################
 # Print the rootfs subvol path allocated for a CT on the dir storage.
 #
 # Resolution order:
@@ -1055,6 +1364,10 @@ mount_rootfs() {
   deploy=$(deploy_path "$STATEROOT" "$sysroot")
   [[ -n $deploy ]] || die "no deployment for CT $vmid (stateroot $STATEROOT)"
 
+  # A stale record must not keep a container from starting: say so and go on.
+  record_pct "$vmid" \
+    || warn "CT $vmid: pct options not recorded; redeploy would use the previous record"
+
   if composefs_mounted "$root"; then
     return 0 # the view itself is already in place (e.g. CT already running)
   fi
@@ -1405,13 +1718,15 @@ cmd_create() {
   # mode 700) makes tar exit 2 ("failed to return to initial working directory").
   # Anchor every command to / before touching the tree.
   cd /
-  [[ -f "/etc/pve/lxc/$vmid.conf" ]] && die "CT $vmid already exists"
+  [[ -f "$LXC_CONF_DIR/$vmid.conf" ]] && die "CT $vmid already exists"
 
   # Per-volume storage choice at creation: --rootfs-storage/--mpN-storage win
   # over the CONF preference (MPn_STORAGE), anything empty follows the
   # resolved ROOTFS_STORAGE — every candidate is validated against the
   # storage.cfg content declarations, never hard-coded.
   local arg roots_pref="" mp0_pref="" mp1_pref="" mp2_pref=""
+  local compose="" lxc_lines=() load=1
+  local etc_size=$MP_ETC_SIZE var_size=$MP_VAR_SIZE bootc_size=$MP_BOOTC_SIZE
   local pct_opts=()
   while (($#)); do
     arg=$1
@@ -1425,9 +1740,16 @@ cmd_create() {
       --mp1-storage) mp1_pref=${1?--mp1-storage needs a value}; shift ;;
       --mp2-storage=*) mp2_pref=${arg#*=} ;;
       --mp2-storage) mp2_pref=${1?--mp2-storage needs a value}; shift ;;
+      --mp0-size=*) etc_size=${arg#*=} ;;
+      --mp1-size=*) var_size=${arg#*=} ;;
+      --mp2-size=*) bootc_size=${arg#*=} ;;
+      --compose=*) compose=${arg#*=} ;;
+      --no-load-images) load=0 ;;
+      --lxc-line=*) lxc_lines+=("${arg#*=}") ;;
       *) pct_opts+=("$arg") ;;
     esac
   done
+  [[ -n $compose ]] || compose=$(compose_for_image "$imgref")
 
   local rootfs_st mp0_st mp1_st mp2_st
   rootfs_st=$(volume_storage rootdir "${roots_pref:-$ROOTFS_STORAGE}" \
@@ -1443,26 +1765,48 @@ cmd_create() {
   # Rootless podman (compose2bootc default since ticket L66) needs the FUSE
   # device for its overlay storage and /dev/net/tun for slirp4netns networking.
   # They can only be handed to the CT from the host: mknod inside is EPERM.
-  local dev_opts=()
-  [ -e /dev/fuse ] && dev_opts+=(--dev0 /dev/fuse)
-  [ -e /dev/net/tun ] && dev_opts+=(--dev1 /dev/net/tun)
+  # A caller-provided option replaces the default: pct refuses duplicates.
+  local opts=() dev slot=0
+  has_pct_opt unprivileged "${pct_opts[@]}" || opts+=(--unprivileged 1)
+  has_pct_opt features "${pct_opts[@]}" || opts+=(--features nesting=1)
+  has_pct_opt hostname "${pct_opts[@]}" || opts+=(--hostname "ct$vmid")
+  has_pct_opt net0 "${pct_opts[@]}" \
+    || opts+=(--net0 "name=eth0,bridge=vmbr0,ip=dhcp,type=veth,firewall=1")
+  for dev in /dev/fuse /dev/net/tun; do
+    [ -e "$dev" ] || continue
+    while has_pct_opt "dev$slot" "${pct_opts[@]}"; do slot=$((slot + 1)); done
+    opts+=("--dev$slot" "$dev")
+    slot=$((slot + 1))
+  done
   pct create "$vmid" "$TEMPLATE_STORAGE:vztmpl/$tmpl" \
-    --unprivileged 1 --features nesting=1 \
-    --hostname "ct$vmid" --rootfs "$rootfs_st:0" \
-    --mp0 "$mp0_st:$MP_ETC_SIZE,mp=/etc" \
-    --mp1 "$mp1_st:$MP_VAR_SIZE,mp=/var" \
-    --mp2 "$mp2_st:$MP_BOOTC_SIZE,mp=/usr/lib/bootc" \
-    --net0 name=eth0,bridge=vmbr0,ip=dhcp,type=veth,firewall=1 \
-    "${dev_opts[@]}" "${pct_opts[@]}" \
+    "${opts[@]}" --rootfs "$rootfs_st:0" \
+    --mp0 "$mp0_st:$etc_size,mp=/etc" \
+    --mp1 "$mp1_st:$var_size,mp=/var" \
+    --mp2 "$mp2_st:$bootc_size,mp=/usr/lib/bootc" \
+    "${pct_opts[@]}" \
     || die "pct create failed"
 
   local stateroot
   stateroot=$(stateroot_for_image "$imgref" "$vmid")
-  reg_write "$vmid" "$stateroot" "$imgref"
+  reg_write "$vmid" "$stateroot" "$imgref" "$compose"
+  if ((${#lxc_lines[@]})); then
+    printf '%s\n' "${lxc_lines[@]}" >>"$LXC_CONF_DIR/$vmid.conf" \
+      || die "cannot restore the lxc.* lines of CT $vmid"
+  fi
   cmd_deploy "$imgref" "$stateroot" "$(ct_sysroot "$vmid")"
 
   normalise_conf "$vmid"
   mount_rootfs "$vmid"
+  record_pct "$vmid" || die "CT $vmid: cannot record its pct options"
+  if [[ -n $compose && -n $(stack_units "$(basename "$(dirname "$compose")")") ]]; then
+    if ((load)); then
+      info "CT $vmid: starting it to load the stack images, then shutting it down (--no-load-images skips this)"
+      (cmd_load_images "$vmid") \
+        || die "CT $vmid created but its images are not loaded; retry: $PROG load-images $vmid"
+    else
+      info "CT $vmid: images not loaded; run: $PROG load-images $vmid"
+    fi
+  fi
   info "CT $vmid created. Start it from the Web UI or: pct start $vmid"
 }
 
@@ -1718,7 +2062,7 @@ cmd_destroy() {
     fi
   fi
   pct destroy "$vmid" --purge 2>/dev/null
-  rm -f "$(reg_file "$vmid")"
+  rm -f "$(reg_file "$vmid")" "$REG_DIR/$vmid.pct"
   rm -rf "${STATE_DIR:?}/$vmid" "${STATE_DIR:?}/$vmid.env"
   info "CT $vmid destroyed (stateroot $stateroot purged)"
 }
@@ -1760,6 +2104,138 @@ parse_stack_args() {
 }
 
 #######################################
+# Record the whole stack directory (compose file and every sibling) as the
+# persistent source of a stack. The compose file is stored as
+# docker-compose.yml. The payload and relocation reports of earlier publishes
+# are kept; files removed from the source disappear from the record.
+# Globals:
+#   COMPOSE_DIR, STACKS_DIR
+# Arguments:
+#   $1 - compose file
+#   $2 - stack name
+#######################################
+record_stack_dir() {
+  local compose=$1 stack=$2 src dest="$COMPOSE_DIR/$2" tmp base meta link
+  src=$(cd "$(dirname "$compose")" && pwd -P) || die "cannot enter the directory of $compose"
+  base=$(basename "$compose")
+  mkdir -p "$COMPOSE_DIR"
+  if [[ $src -ef $dest ]]; then
+    [[ $base == docker-compose.yml ]] || cp "$compose" "$dest/docker-compose.yml" \
+      || die "cannot record $compose"
+    return 0
+  fi
+  [[ $src != / && ! $src -ef ${HOME:-/} ]] \
+    || die "$compose must live in its own stack directory, not in $src"
+  [[ $(realpath -m "$COMPOSE_DIR")/ != "${src%/}"/* ]] \
+    || die "COMPOSE_DIR ($COMPOSE_DIR) is inside the stack directory $src"
+  tmp=$(mktemp -d "$COMPOSE_DIR/.$stack.XXXXXX") || die "cannot stage the stack record"
+  cp -a "$src/." "$tmp/" || { rm -rf "$tmp"; die "cannot record the stack directory $src"; }
+  # A stack staged in the build root also holds generated build data.
+  if [[ $src -ef $STACKS_DIR/$stack ]]; then
+    rm -rf "${tmp:?}/context" "$tmp"/*.payload.env
+  fi
+  [[ $base == docker-compose.yml ]] || cp "$compose" "$tmp/docker-compose.yml" \
+    || { rm -rf "$tmp"; die "cannot record $compose"; }
+  for meta in "$stack.payload.env" "$stack.RELOCATIONS.txt"; do
+    [[ ! -f $dest/$meta ]] || cp -p "$dest/$meta" "$tmp/$meta" \
+      || { rm -rf "$tmp"; die "cannot keep $dest/$meta"; }
+  done
+  while IFS= read -r -d '' link; do
+    [[ $(realpath -m "$link") == "$(realpath -m "$tmp")"/* ]] \
+      || warn "symlink ${link#"$tmp"/} points outside the stack directory: its target is not recorded"
+  done < <(find "$tmp" -type l -print0)
+  chmod 0700 "$tmp" # sibling files may hold secrets
+  rm -rf "${dest:?}" && mv "$tmp" "$dest" || die "cannot replace the stack record $dest"
+}
+
+#######################################
+# Build the application images a recorded compose file knows how to build
+# (services with both image: and build:) and that this host does not have.
+# Arguments:
+#   $1 - compose file
+# Returns:
+#   Exits 1 on an unsupported build definition or a failed build.
+#######################################
+build_app_images() {
+  local compose=$1 plan image n arg
+  local -a build_args
+  plan=$(mktemp) || die "cannot create a temporary file"
+  python3 - "$compose" >"$plan" <<'PY' || { rm -f "$plan"; die "cannot read the build: entries of $compose"; }
+import os, sys, yaml
+
+path = sys.argv[1]
+base = os.path.dirname(os.path.abspath(path))
+with open(path) as fh:
+    doc = yaml.safe_load(fh) or {}
+for name, spec in (doc.get("services") or {}).items():
+    build, image = spec.get("build"), spec.get("image")
+    if not build or not image:
+        continue
+    if isinstance(build, str):
+        build = {"context": build}
+    extra = set(build) - {"context", "dockerfile", "args", "target"}
+    if extra:
+        sys.exit(f"service {name}: unsupported build keys: {sorted(extra)}")
+    context = os.path.normpath(os.path.join(base, build.get("context", ".")))
+    cmd = ["-t", image]
+    if build.get("dockerfile"):
+        cmd += ["-f", os.path.join(context, build["dockerfile"])]
+    if build.get("target"):
+        cmd += ["--target", build["target"]]
+    args = build.get("args") or []
+    if isinstance(args, dict):
+        args = [f"{k}={v}" for k, v in args.items()]
+    for arg in args:
+        cmd += ["--build-arg", str(arg)]
+    cmd.append(context)
+    if any("$" in c for c in cmd):
+        sys.exit(f"service {name}: variables in image:/build: are not supported")
+    sys.stdout.write("".join(f + "\0" for f in [image, str(len(cmd))] + cmd))
+PY
+  while IFS= read -r -d '' image <&3; do
+    IFS= read -r -d '' n <&3
+    build_args=()
+    while ((n-- > 0)); do
+      IFS= read -r -d '' arg <&3
+      build_args+=("$arg")
+    done
+    podman image exists "$image" </dev/null && continue
+    info "building application image $image"
+    podman build "${build_args[@]}" </dev/null \
+      || { rm -f "$plan"; die "cannot build application image $image"; }
+  done 3<"$plan"
+  rm -f "$plan"
+}
+
+#######################################
+# Reinstall the rebuild timer of a stack that had one: its rebuild
+# configuration (a COMPOSE= line) survives on the persistent storage.
+# Globals:
+#   STACKS_DIR, COMPOSE_ENV_DIR, COMPOSE_GUEST_ENV_DIR
+# Arguments:
+#   $1 - recorded compose file
+#   $2 - stack name
+# Returns:
+#   1 when the timer could not be installed.
+#######################################
+reinstall_timer() {
+  local compose=$1 stack=$2 env="$COMPOSE_ENV_DIR/$2.env" old
+  [[ -f $env ]] || return 0
+  old=$(sed -n 's/^COMPOSE=//p' "$env" | tail -n 1)
+  [[ -n $old ]] || return 0
+  # The directory the timer was installed from may not exist on this host.
+  if [[ ! -f $old ]]; then
+    sed -i "s|^COMPOSE=.*|COMPOSE=$compose|" "$env" || return 1
+    old=$compose
+  fi
+  info "reinstalling the rebuild timer of $stack"
+  COMPOSE2BOOTC_STATE_ROOT="$STACKS_DIR" \
+  COMPOSE2BOOTC_CONF_ROOT="$COMPOSE_ENV_DIR" \
+  COMPOSE2BOOTC_GUEST_CONF_ROOT="$COMPOSE_GUEST_ENV_DIR" \
+    compose2bootc install-timer "$old" --name "$stack"
+}
+
+#######################################
 # Build a compose stack into a bootc image (smoke-gated) and record the
 # compose source the rebuilt stack derives from.
 # Globals:
@@ -1797,9 +2273,7 @@ cmd_build() {
     >/dev/null \
     || die "compose2bootc build failed (smoke test not passed; image not published)"
 
-  mkdir -p "$COMPOSE_DIR/$STACK"
-  [[ $compose == "$COMPOSE_DIR/$STACK/docker-compose.yml" ]] \
-    || cp "$compose" "$COMPOSE_DIR/$STACK/docker-compose.yml"
+  record_stack_dir "$compose" "$STACK"
   # stdout stays clean (callers capture the image reference); tell the user on stderr.
   echo "$PROG: BUILD OK: $imgref (compose source: $COMPOSE_DIR/$STACK/docker-compose.yml)" >&2
   echo "$imgref"
@@ -1992,6 +2466,7 @@ cmd_adopt() {
   reg_write "$vmid" "$stateroot" "$imgref" "${compose:-}"
   normalise_conf "$vmid"
   mount_rootfs "$vmid"
+  record_pct "$vmid" || die "CT $vmid: cannot record its pct options"
   info "CT $vmid adopted; start it from the Web UI or: pct start $vmid"
 }
 
@@ -2261,7 +2736,7 @@ cmd_subvol_path() {
 #   Exits with the given code.
 #######################################
 usage() {
-  sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,/^# What it does:/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -2306,6 +2781,8 @@ main() {
     templates) cmd_templates "$@" ;;
     refresh) cmd_refresh "$@" ;;
     adopt) cmd_adopt "$@" ;;
+    redeploy) cmd_redeploy "$@" ;;
+    load-images) cmd_load_images "$@" ;;
     guest-adopt) cmd_guest_adopt "$@" ;;
     guest-mount) cmd_guest_mount "$@" ;;
     guest-umount) cmd_guest_umount "$@" ;;

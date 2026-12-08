@@ -396,9 +396,12 @@ EOF
 chmod +x "$STUBBIN/compose2bootc"
 need_compose() { :; }
 : >"$TMP/cb-recv.log"
+# A stack lives in its own directory: the whole directory is recorded.
+mkdir -p "$TMP/stack-src"
+cp "$TMP/guest-compose.yml" "$TMP/stack-src/guest-compose.yml"
 STACKS_DIR="$TMP/stacks" COMPOSE_DIR="$TMP/compose" COMPOSE_ENV_DIR="$TMP/secrets" \
   COMPOSE_GUEST_ENV_DIR=/etc/compose2bootc PVECT_TEST_CBLOG="$TMP/cb-recv.log" \
-  cmd_build "$TMP/guest-compose.yml" --name s >/dev/null 2>&1
+  cmd_build "$TMP/stack-src/guest-compose.yml" --name s >/dev/null 2>&1
 eq "$(cat "$TMP/cb-recv.log" 2>/dev/null)" "$TMP/stacks|$TMP/secrets|/etc/compose2bootc" "cmd_build passes the persistent roots to compose2bootc"
 if (( fail )); then
   info "pvect-ostree tests FAILED"
