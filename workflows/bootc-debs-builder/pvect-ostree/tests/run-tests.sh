@@ -379,7 +379,9 @@ EOF
 COMPOSE2BOOTC_CONF_FILE="$TMP/cb.conf" COMPOSE2BOOTC_GUEST_CONF_ROOT=/run/compose2bootc \
   "$CBROOT" generate "$TMP/guest-compose.yml" --name guestenv --root --workdir "$TMP/gen" >/dev/null 2>&1 \
   || bad "compose2bootc generate failed with a custom guest env root"
-if grep -q "^EnvironmentFile=/run/compose2bootc/guestenv.env$" "$TMP/gen/systemd/app.container" 2>/dev/null; then
+# 0.2.0 filters the stack env per service: the configured guest root is the
+# source filter-env reads.
+if grep -q "^ExecStartPre=/usr/libexec/compose2bootc/filter-env /run/compose2bootc/guestenv.env " "$TMP/gen/systemd/app.container" 2>/dev/null; then
   ok "the generated unit uses the configured guest env root"
 else
   bad "the generated unit kept a hardcoded env path"
