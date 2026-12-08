@@ -1,0 +1,181 @@
+#!/bin/bash
+# Seed the guest-side network configuration of a container whose writable /etc
+# has no provider: the PVE net keys are read back and rendered for the manager
+# the image actually ships. The host-side container configuration is never
+# edited; only files inside the container own /etc are written.
+#
+# Why: an "unmanaged" guest gets no interface configuration from PVE, so eth0
+# stays down unless the image configures it. Images that configure themselves
+# (their manager declares the interface already) are left untouched.
+#
+# Usage:
+#   guest-network --etc DIR [--image-root DIR] < <pct config output>
+#
+# Exit codes:
+#   0 - configuration present after the run, or nothing to do
+#   2 - usage error
+#   3 - no supported manager found: nothing written, the caller reports it
+set -euo pipefail
+
+info() { echo "guest-network: $*" >&2; }
+
+usage() {
+  echo "usage: guest-network --etc DIR [--image-root DIR] < pct-config" >&2
+  exit 2
+}
+
+etc=
+image_root=
+while (($#)); do
+  case $1 in
+    --etc) etc=${2:?}; shift 2 ;;
+    --image-root) image_root=${2:?}; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[[ -n $etc && -d $etc ]] || usage
+
+# Interfaces the container will actually get, from its own configuration:
+#   net0: name=eth0,bridge=vmbr0,ip=dhcp,type=veth
+# A net key without name= still gets eth<N>, the LXC default.
+interfaces() {
+  local line key index rest name ip4 ip6 mode
+  local -a fields
+  local field
+  while IFS= read -r line; do
+    key=${line%%:*}
+    [[ $key =~ ^net[0-9]+$ ]] || continue
+    index=${key#net}
+    rest=${line#*:}
+    name='' ip4='' ip6=''
+    IFS=, read -r -a fields <<<"$rest"
+    for field in "${fields[@]}"; do
+      field=${field// /}
+      case $field in
+        name=*) name=${field#name=} ;;
+        ip=*) ip4=${field#ip=} ;;
+        ip6=*) ip6=${field#ip6=} ;;
+      esac
+    done
+    name=${name:-eth$index}
+    # ip=dhcp, ip=auto, ip=manual, 0.0.0.0 or no key: handed out by the
+    # network. A CIDR address is a static configuration.
+    if [[ $ip4 =~ ^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+/ ]] && [[ $ip4 != 0.0.0.0/* ]]; then
+      mode=static
+    else
+      mode=dhcp
+    fi
+    printf "%s\t%s\t%s\t%s\t%s\n" "$name" "$mode" "${ip4%%/*}" "${ip4#*/}" "$ip6"
+  done
+}
+
+changed=0
+manager=
+
+# An interface some manager already declares (a guest seeded earlier, or
+# configured by hand under any file name) is left entirely alone: adding a
+# second declaration would change a working container at its next mount.
+declared() {
+  local name=${1//./[.]}
+  grep -qsE "^[[:space:]]*iface[[:space:]]+${name}(@[^[:space:]]+)?[[:space:]]" \
+    "$etc/network/interfaces" && return 0
+  grep -qsE "^[[:space:]]*Name[[:space:]]*=(.*[[:space:]])?${name}([[:space:]]|\$)" \
+    "$etc"/systemd/network/*.network
+}
+
+# ifupdown (Debian, Alpine): the file exists but PVE never wrote a stanza
+# for an unmanaged guest.
+seed_ifupdown() {
+  local name=$1 mode=$2 addr=$3 prefix=$4 ip6=$5
+  local file=$etc/network/interfaces
+  [[ -f $file ]] || return 1
+  manager=ifupdown
+  if grep -qE "^[[:space:]]*iface[[:space:]]+${name}[[:space:]]+" "$file"; then
+    return 0
+  fi
+  {
+    echo
+    echo "auto $name"
+    if [[ $mode == static ]]; then
+      echo "iface $name inet static"
+      echo "    address $addr/$prefix"
+    else
+      echo "iface $name inet dhcp"
+    fi
+    if [[ -n $ip6 && $ip6 != auto && $ip6 != dhcp && $ip6 == */* ]]; then
+      echo "iface $name inet6 static"
+      echo "    address $ip6"
+    fi
+  } >>"$file"
+  info "ifupdown stanza written for $name in $file"
+  changed=1
+  return 0
+}
+
+# systemd-networkd: the unit ships in the image, so a .network file plus the
+# static enable link is enough; enabling by symlink stays bootc-compatible.
+seed_networkd() {
+  local name=$1 mode=$2 addr=$3 prefix=$4 ip6=$5
+  local unit=/usr/lib/systemd/system/systemd-networkd.service
+  [[ -n $image_root && -f $image_root$unit ]] || return 1
+  manager=networkd
+  local dir=$etc/systemd/network
+  local file=$dir/10-$name.network
+  mkdir -p "$dir"
+  if [[ -e $file ]]; then
+    return 0
+  fi
+  {
+    echo "[Match]"
+    echo "Name=$name"
+    echo
+    echo "[Network]"
+    if [[ $mode == static ]]; then
+      echo "Address=$addr/$prefix"
+    else
+      echo "DHCP=yes"
+    fi
+    if [[ -n $ip6 && $ip6 == */* ]]; then
+      echo "Address=$ip6"
+    fi
+  } >"$file"
+  local wants=$etc/systemd/system/multi-user.target.wants
+  mkdir -p "$wants"
+  [[ -e $wants/systemd-networkd.service ]] \
+    || ln -s "$unit" "$wants/systemd-networkd.service"
+  if [[ -L $etc/systemd/system/systemd-networkd.service ]] \
+    && [[ $(readlink "$etc/systemd/system/systemd-networkd.service") == /dev/null ]]; then
+    # The mask is the host-OS default list; here networkd is the only thing
+    # that can bring the interface just declared up.
+    rm "$etc/systemd/system/systemd-networkd.service"
+    info "unmasked systemd-networkd.service for $name"
+  fi
+  info "networkd unit written for $name in $file"
+  changed=1
+  return 0
+}
+
+found=0
+while IFS=$'\t' read -r name mode addr prefix ip6; do
+  [[ -n $name ]] || continue
+  found=1
+  if declared "$name"; then
+    manager=${manager:-declared}
+    continue
+  fi
+  seed_ifupdown "$name" "$mode" "$addr" "$prefix" "$ip6" || true
+  seed_networkd "$name" "$mode" "$addr" "$prefix" "$ip6" || true
+done < <(interfaces)
+
+if ((found == 0)); then
+  info "the container declares no network interface"
+  exit 0
+fi
+if [[ -z $manager ]]; then
+  info "no ifupdown file and no systemd-networkd unit in this image: the image manages its own network"
+  exit 3
+fi
+if ((changed)); then
+  info "guest network seeded ($manager)"
+fi
+exit 0

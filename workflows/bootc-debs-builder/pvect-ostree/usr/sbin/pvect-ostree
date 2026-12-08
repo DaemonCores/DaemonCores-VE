@@ -935,13 +935,14 @@ build_writable_layers() {
   fi
 
   mkdir -p "$var_run"
+  local seed fresh=0
+  seed="$deploy/usr/etc"
+  # Bootc images may carry the default /etc either under /usr/etc (composefs
+  # layout) or straight at /etc — seed whichever the deployment actually has.
+  [[ -d $seed ]] || seed="$deploy/etc"
   if [[ ! -d "$etc_run/systemd" ]]; then
+    fresh=1
     mkdir -p "$etc_run/systemd/system"
-    local seed
-    seed="$deploy/usr/etc"
-    # Bootc images may carry the default /etc either under /usr/etc (composefs
-    # layout) or straight at /etc — seed whichever the deployment actually has.
-    [[ -d $seed ]] || seed="$deploy/etc"
     cp -a "$seed/." "$etc_run/" 2>/dev/null \
       || { unstage_mp_dir "$var_stage"; unstage_mp_dir "$etc_stage"; die "cannot seed /etc from $seed"; }
     # /etc/os-release is a symlink into /usr/lib in Debian/bootc images; the
@@ -957,6 +958,16 @@ build_writable_layers() {
       ln -sf /dev/null "$etc_run/systemd/system/$u"
     done
   fi
+  # Deliver the image's /etc changes on update, keeping local ones. On a fresh
+  # seed this only records what was delivered.
+  local em=/usr/libexec/pvect-ostree/etc-merge
+  [[ -x $em ]] || die "etc-merge helper missing: /etc cannot follow the image"
+  if [[ $fresh -eq 0 && ! -d $var_run/lib/pvect-ostree/etc-default ]]; then
+    warn "no record of the previously delivered /etc: only missing files are added"
+  fi
+  "$em" --new "$seed" --etc "$etc_run" \
+    --snapshot "$var_run/lib/pvect-ostree/etc-default" \
+    || die "cannot merge the image /etc into the container"
   # PVE never writes the resolver for an unmanaged guest; aardvark-dns (netavark
   # DNS) needs one at service start, so seed the host resolver once.
   if [[ ! -s $etc_run/resolv.conf && -r /etc/resolv.conf ]]; then
@@ -969,7 +980,27 @@ build_writable_layers() {
     printf '%s\n' '{"default":[{"type":"insecureAcceptAnything"}]}' \
       >"$etc_run/containers/policy.json"
   fi
-  chown -R "$UID_BASE:$UID_BASE" "$etc_run" "$var_run"
+  # PVE writes no interface configuration for an "unmanaged" guest, so an
+  # image that does not configure itself keeps its net card down. Render the
+  # container's own net keys into its /etc, for the manager the image ships.
+  # Only the guest-side files are written: the host-side CT config is never
+  # touched, and an image that already declares the interface is left alone.
+  local gn=/usr/libexec/pvect-ostree/guest-network
+  if [[ -x $gn ]]; then
+    local gn_rc=0
+    pct config "$vmid" | "$gn" --etc "$etc_run" --image-root "$deploy" || gn_rc=$?
+    case $gn_rc in
+      0) : ;;
+      3) warn "the image ships neither an ifupdown file nor systemd-networkd: its network is not seeded" ;;
+      *) warn "guest network seeding failed (exit $gn_rc)" ;;
+    esac
+  else
+    warn "guest-network helper missing: the CT network configuration is not seeded"
+  fi
+  # Shift only what the host just wrote. Ids at or above UID_BASE already belong
+  # to the guest: a recursive chown on update would hand its data to root.
+  find "$etc_run" "$var_run" \( -uid "-$UID_BASE" -o -gid "-$UID_BASE" \) \
+    -exec chown -h "$UID_BASE:$UID_BASE" {} +
   # Secrets live on the persistent host store, never in the image: deliver the
   # stack env file into the writable /etc at the path the quadlets reference.
   seed_compose_env "$vmid" "$etc_run"
@@ -1409,6 +1440,12 @@ cmd_create() {
   local tmpl
   tmpl=$(alloc_template)
   info "allocating rootfs + writable layers via pct create (template $tmpl, discarded)"
+  # Rootless podman (compose2bootc default since ticket L66) needs the FUSE
+  # device for its overlay storage and /dev/net/tun for slirp4netns networking.
+  # They can only be handed to the CT from the host: mknod inside is EPERM.
+  local dev_opts=()
+  [ -e /dev/fuse ] && dev_opts+=(--dev0 /dev/fuse)
+  [ -e /dev/net/tun ] && dev_opts+=(--dev1 /dev/net/tun)
   pct create "$vmid" "$TEMPLATE_STORAGE:vztmpl/$tmpl" \
     --unprivileged 1 --features nesting=1 \
     --hostname "ct$vmid" --rootfs "$rootfs_st:0" \
@@ -1416,7 +1453,7 @@ cmd_create() {
     --mp1 "$mp1_st:$MP_VAR_SIZE,mp=/var" \
     --mp2 "$mp2_st:$MP_BOOTC_SIZE,mp=/usr/lib/bootc" \
     --net0 name=eth0,bridge=vmbr0,ip=dhcp,type=veth,firewall=1 \
-    "${pct_opts[@]}" \
+    "${dev_opts[@]}" "${pct_opts[@]}" \
     || die "pct create failed"
 
   local stateroot
@@ -1455,6 +1492,9 @@ cmd_update() {
   [[ "$(pct status "$vmid" 2>/dev/null)" == *running* ]] && running=1
   [[ $running -eq 1 ]] && pct shutdown "$vmid" --timeout 60 2>/dev/null
 
+  # The composefs view is read-only and shadows the per-CT sysroot: drop it
+  # before deploying, or the deploy cannot write into the subvol.
+  umount_rootfs "$vmid"
   cmd_deploy "$imgref" "$STATEROOT" "$(ct_sysroot "$vmid")"
   reg_write "$vmid" "$STATEROOT" "$imgref" "$compose_saved"
   umount_rootfs "$vmid"

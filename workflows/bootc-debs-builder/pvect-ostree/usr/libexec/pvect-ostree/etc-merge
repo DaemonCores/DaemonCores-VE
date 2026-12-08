@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Three-way merge of the image's default /etc into a CT's writable /etc.
+
+usage: etc-merge --new <image default> --etc <CT /etc> --snapshot <dir>
+
+The snapshot is the default delivered last time. A file still equal to it
+follows the image (updated or removed); a locally changed or locally deleted
+file is left alone. Without a snapshot only missing files are added, since
+nothing tells a local change apart. The CT must be stopped. Its content is
+untrusted: no symlink inside it is ever followed.
+"""
+import argparse
+import filecmp
+import os
+import shutil
+import stat
+import sys
+
+
+def lstat(path):
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def same(a, b):
+    sa, sb = lstat(a), lstat(b)
+    if sa is None or sb is None or stat.S_IFMT(sa.st_mode) != stat.S_IFMT(sb.st_mode):
+        return False
+    if stat.S_ISLNK(sa.st_mode):
+        return os.readlink(a) == os.readlink(b)
+    if stat.S_ISREG(sa.st_mode):
+        return (stat.S_IMODE(sa.st_mode) == stat.S_IMODE(sb.st_mode)
+                and filecmp.cmp(a, b, shallow=False))
+    return stat.S_ISDIR(sa.st_mode)
+
+
+def safe_parent(root, rel):
+    """True when every directory leading to rel is a real directory."""
+    path = root
+    for part in rel.split(os.sep)[:-1]:
+        path = os.path.join(path, part)
+        st = lstat(path)
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            return False
+    return True
+
+
+def entries(root):
+    """Relative paths of everything below root, parents first."""
+    for top, dirs, files in os.walk(root):
+        for name in sorted(dirs) + sorted(files):
+            yield os.path.relpath(os.path.join(top, name), root)
+
+
+def install(src, dst):
+    tmp = dst + ".pvect-new"
+    if lstat(tmp) is not None:
+        os.unlink(tmp)
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), tmp)
+    else:
+        shutil.copy2(src, tmp, follow_symlinks=False)
+    os.replace(tmp, dst)
+
+
+def merge(new, etc, old):
+    kept = 0
+    for rel in entries(new):
+        src, dst = os.path.join(new, rel), os.path.join(etc, rel)
+        mode = os.lstat(src).st_mode
+        if not safe_parent(etc, rel):
+            continue
+        cur = lstat(dst)
+        was = old is not None and safe_parent(old, rel) and lstat(os.path.join(old, rel)) is not None
+        if stat.S_ISDIR(mode):
+            if cur is None and not was:
+                os.mkdir(dst)
+                shutil.copystat(src, dst)
+        elif not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            continue
+        elif cur is None:
+            if not was:
+                install(src, dst)
+        elif not same(src, dst):
+            if was and same(os.path.join(old, rel), dst):
+                install(src, dst)
+            else:
+                kept += 1
+    if old is not None:
+        for rel in list(entries(old))[::-1]:
+            dst = os.path.join(etc, rel)
+            if lstat(os.path.join(new, rel)) is not None or not safe_parent(etc, rel):
+                continue
+            was = os.path.join(old, rel)
+            if not os.path.isdir(was) and same(was, dst):
+                os.unlink(dst)
+    return kept
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--new", required=True)
+    ap.add_argument("--etc", required=True)
+    ap.add_argument("--snapshot", required=True)
+    args = ap.parse_args()
+    # The snapshot lives in the CT's /var: refuse a symlinked path to it.
+    parent = os.path.dirname(args.snapshot)
+    for path in (os.path.dirname(parent), parent, args.snapshot):
+        if os.path.islink(path):
+            sys.exit(f"etc-merge: {path} is a symlink")
+    old = args.snapshot if os.path.isdir(args.snapshot) else None
+    kept = merge(args.new, args.etc, old)
+    if kept:
+        print(f"etc-merge: {kept} file(s) differ from the image and were kept")
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp = args.snapshot + ".pvect-new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(args.new, tmp, symlinks=True)
+    shutil.rmtree(args.snapshot, ignore_errors=True)
+    os.rename(tmp, args.snapshot)
+
+
+if __name__ == "__main__":
+    main()

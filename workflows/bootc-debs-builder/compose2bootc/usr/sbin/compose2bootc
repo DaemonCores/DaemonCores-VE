@@ -28,7 +28,7 @@ set -euo pipefail
 # Constants and defaults
 ######################################################################
 readonly PROG="compose2bootc"
-readonly VERSION="0.1.0"
+readonly VERSION="0.2.0"
 readonly DEFAULT_BASE="ghcr.io/daemoncores/debian-bootc:latest"
 # Host-side roots. They are DEFAULTS: the packaged configuration file
 # (/etc/compose2bootc/compose2bootc.conf) is sourced next, then the
@@ -61,6 +61,21 @@ REGISTRY=""
 WORKDIR=""
 PROMOTE=0
 NO_TEST=0
+# Owner rule 2026-11-28 (ticket L66): services run as a normal user by
+# default, rootless; --root restores the historical rootful units.
+# The account name and password are asked once per stack, then reused.
+RUN_AS=""
+RUN_UID=""
+readonly DEFAULT_UID="1500"
+RUN_ROOT=0
+# 0 = auto-detect; 1 = --root, 2 = --rootless explicitly chosen.
+RUN_ROOT_EXPLICIT=0
+# Historical output compatibility for already-deployed rootful stacks.
+COMPAT=0
+COMPAT_EXPLICIT=0
+# 1 only when resolve_mode found evidence of a real prior build, not merely a
+# compose file dropped into STATE_ROOT by the standard scp+publish flow.
+STACK_EXISTING=0
 
 ######################################################################
 # Logging helpers
@@ -147,6 +162,14 @@ OPTIONS
   --base IMAGE       base bootc image (default: ${DEFAULT_BASE})
   --registry REF     output image reference (default: localhost/<name>:latest)
   --workdir DIR      build context directory (default: ${STATE_ROOT}/<name>/context)
+  --user NAME        service account name (asked when neither given nor saved)
+  --uid N            uid of the service account (default: ${DEFAULT_UID})
+  --rootless         force rootless user Quadlets (default for new stacks)
+  --root             force rootful system Quadlets (historical mode)
+  --compat           force the historical rootful layout (single network);
+                     output stays byte-identical to 0.1.0
+  --no-compat        force the current layout and per-service env filtering,
+                     even for an existing rootful stack
   --promote          on a passing test, retag the image to --registry (CI/timer mode)
   --no-test          skip the healthcheck smoke test (promote without gating)
   --dry-run          generate the context only; do not build (alias: generate)
@@ -154,8 +177,59 @@ OPTIONS
   -v, --verbose      verbose logging
   -h, --help         this help
 
-Every service becomes a Quadlet .container; the stack shares one Quadlet .network so
-services still resolve each other by their compose service name (no URL rewrite).
+By default each service runs rootless as the service account. Its name and password
+are asked once on a terminal and the account is added to the sudo group. Only the
+password hash is kept, in ${CONF_ROOT}/<stack>.account (mode 0600), so later and
+timer rebuilds do not prompt. The services use user Quadlets
+under /etc/containers/systemd/users/<uid>; the LXC must carry the
+/dev/fuse and /dev/net/tun devices. Ports below 1024 are not bindable rootless.
+Mode is auto-detected from evidence of a real prior build: a generated
+${STATE_ROOT}/<name>/context/Containerfile, a <name>/*.payload.env written by
+pvect-ostree, or ${CONF_ROOT}/<name>.env containing a COMPOSE= line. A saved
+.mode or .compat keeps priority. A lone docker-compose.yml dropped under
+${STATE_ROOT}/<name> (the normal scp+publish staging step) or a secrets-only env
+file is NOT evidence, so a new stack stays rootless and strict. An existing
+rootful stack keeps its mode and historical single-network layout; the chosen
+layout is saved in ${CONF_ROOT}/<name>.compat so a later run cannot undo it.
+--rootless migrates an existing stack to rootless; --no-compat upgrades an
+existing rootful stack to the current network layout and per-service env
+filtering, persistently. Compatibility mode names any isolation key it must
+ignore; --compat on a stack with no prior build evidence is refused when such a
+key is present.
+Compatibility mode reproduces the 0.1.0 context byte for byte (Containerfile,
+units, EnvironmentFile); the filtering helper and its Containerfile lines are
+emitted only for a new stack or after --no-compat.
+Every service becomes a Quadlet .container. Top-level networks become Quadlet
+.network units; a service can join several, and network_mode: service:<name>
+shares another service's network namespace. Services still resolve each other by
+their compose service name (no URL rewrite): ContainerName follows container_name
+and NetworkAlias carries the compose service name.
+Only the service keys compose2bootc can express are accepted: an unknown key is a
+hard error at generate time instead of being silently dropped. All errors are
+reported in one run. In compatibility mode, keys that 0.1.0 ignored are accepted
+and ignored, never applied; new stacks and --no-compat implement them. Supported
+keys:
+image, build (with a pre-built image), depends_on, ports, environment, volumes,
+healthcheck, command, entrypoint, restart, networks, network_mode, cap_add,
+cap_drop, security_opt (no-new-privileges), read_only, tmpfs, pids_limit,
+mem_limit, shm_size, user, init, dns, userns_mode (keep-id[:uid=N[,gid=N]],
+rootless only: map a container uid onto the service account so bind-mounted
+volumes stay writable), pull_policy (always|missing|never|newer),
+container_name, hostname, expose, labels, cpus, group_add, runtime.
+Top-level networks honour internal, name, driver, external, ipam
+(subnet/gateway/ip_range) and labels; an external network is joined by name and
+is not created.
+For a new stack or --no-compat, a volume from /var/run/docker.sock or
+/run/docker.sock is mapped to the Podman API socket and the unit requires
+podman.socket; DOCKER-SOCKETS.txt reports the mapping. Compatibility mode keeps
+the declared host path, exactly as 0.1.0 did.
+For a new stack or --no-compat, secret environment values are filtered per
+service at container start: each unit reads only the variables it references from
+the single ${CONF_ROOT}/<stack>.env file (backward compatible), through
+/usr/libexec/compose2bootc/filter-env. A service cannot read another service's
+secrets. Compatibility mode keeps the 0.1.0 single EnvironmentFile=<stack>.env,
+so an existing deployment is unchanged until the operator opts in with
+--no-compat.
 Persistent data is relocated under ${FHS_VAR_PREFIX} on the LXC (FHS-correct, and the
 only mutable location an OSTree/bootc image ships), while the container-side mount
 target is preserved. Non-FHS targets such as /config are detected and reported.
@@ -231,24 +305,87 @@ require_builder() {
 #   $2 - stack name
 #   $3 - base image
 #   $4 - context output directory
+#   $5 - service account (empty: rootful system units)
+#   $6 - uid of the service account
+#   $7 - account revision (busts the build cache when the password changes)
+#   $8 - 1 to reproduce the installed 0.1.0 layout for a deployed rootful stack
 # Outputs:
 #   A JSON summary on stdout; writes the build context to $4.
 #######################################
 render_context() {
-  local compose="$1" stack="$2" base="$3" ctx="$4"
+  local compose="$1" stack="$2" base="$3" ctx="$4" run_as="$5" run_uid="$6"
+  local run_rev="${7:-}" compat="${8:-0}"
+  local stack_existing="${9:-0}"
   local py
   py="$(mktemp /tmp/${PROG}.transpile.XXXXXX.py)"
   # shellcheck disable=SC2064
   trap "rm -f '${py}'" RETURN
   cat >"${py}" <<'PYEOF'
-import json, os, re, sys
+import ipaddress, json, os, re, shlex, sys
 import yaml
 
-compose_path, stack, base, ctx, var_prefix, guest_conf = sys.argv[1:7]
+_args = sys.argv[1:13]
+compose_path, stack, base, ctx, var_prefix, run_as, run_uid, run_rev = _args[:8]
+# Empty run_as keeps the historical rootful system Quadlets.
+run_as = run_as.strip()
+run_uid = run_uid.strip() or "1500"
+compat = len(_args) > 8 and _args[8].strip() == "1"
+stack_existing = len(_args) > 9 and _args[9].strip() == "1"
+compat_forced = len(_args) > 10 and _args[10].strip() == "1"
+guest_conf = _args[11] if len(_args) > 11 else "/etc/compose2bootc"
+conf_env = f"{guest_conf}/{stack}.env"
+
+# All validation errors are collected, then reported together: a stack with
+# three unsupported keys must name all three, not stop at the first.
+ERRORS = []
+
+def err(msg):
+    ERRORS.append(msg)
+
+def flush_errors():
+    if ERRORS:
+        for msg in ERRORS:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        sys.exit(1)
+
 
 # FHS top-level directories acceptable as a container mount target. Anything else
 # (e.g. /config, /data mounted at the root) is flagged for the relocation report.
 FHS_OK = {"var", "etc", "run", "tmp", "srv", "mnt", "opt", "home", "root", "usr"}
+
+# Service keys this transpiler can faithfully express as Quadlet directives.
+# Anything else is refused instead of silently dropped: a stack that needs a
+# feature compose2bootc does not implement must fail at generate time, not
+# start with a weaker networking or security posture than its compose file.
+SERVICE_KEYS = {
+    "image", "build", "depends_on", "ports", "environment", "volumes",
+    "healthcheck", "command", "entrypoint", "restart", "networks",
+    "network_mode", "cap_add", "cap_drop", "security_opt", "read_only",
+    "tmpfs", "pids_limit", "mem_limit", "shm_size", "user", "init", "dns",
+    "userns_mode", "pull_policy", "container_name", "hostname", "expose",
+    "labels", "cpus", "group_add", "runtime", "env_file",
+}
+NETWORK_KEYS = {"internal", "name", "driver", "external", "ipam", "labels"}
+# 0.1.0 silently ignored these service keys. Compatibility mode keeps that
+# behaviour, so an upgrade cannot reject a deployed stack on a key it never
+# applied; new stacks and --no-compat validate and implement them.
+COMPAT_IGNORED_SERVICE_KEYS = {
+    "container_name", "hostname", "expose", "labels", "cpus", "group_add",
+    "runtime", "cap_drop", "cap_add", "security_opt", "read_only", "tmpfs",
+    "pids_limit", "mem_limit", "shm_size", "user", "userns_mode", "init",
+    "dns", "pull_policy", "networks", "env_file",
+}
+# Security/isolation keys whose silent loss would weaken a service. In
+# compatibility mode they cannot be applied without changing the historical
+# output, so they are named loudly; --compat on a new stack is refused.
+COMPAT_ISOLATION_KEYS = {
+    "cap_add", "cap_drop", "security_opt", "read_only", "tmpfs",
+    "pids_limit", "mem_limit", "shm_size", "user", "userns_mode", "init",
+    "dns", "group_add",
+}
+# A compose stack that mounts the Docker socket wants a container runtime API.
+# The bootc image runs Podman, so the mount is mapped to the Podman API socket.
+DOCKER_SOCKET_SOURCES = {"/var/run/docker.sock", "/run/docker.sock"}
 
 def load(p):
     with open(p) as fh:
@@ -301,7 +438,7 @@ def resolve_publish(p, envm):
         if (val == "" or val is None) and modifier is not None:
             if modifier.startswith("?"):
                 sys.exit(f"publish port '{p}': '{name}' required: {modifier[1:].strip()}")
-            val = modifier
+            val = modifier[1:]
         return val
     resolved = re.sub(r"\$\{([A-Za-z0-9_]+)(?::([-?][^}]*))?\}", sub, str(p))
     if "${" in resolved:
@@ -309,13 +446,29 @@ def resolve_publish(p, envm):
     return resolved.strip(chr(34))
 
 def parse_healthcheck(hc):
-    if not hc or hc.get("disable"):
+    if not hc:
+        return None
+    if not isinstance(hc, dict):
+        sys.exit("healthcheck: expected a mapping")
+    if hc.get("disable"):
         return None
     test = hc.get("test")
     if isinstance(test, list):
-        # ["CMD", ...] or ["CMD-SHELL", "..."]; drop the leading directive.
-        test = test[1:] if test and test[0] in ("CMD", "CMD-SHELL") else test
-        cmd = " ".join(test)
+        if not test:
+            return None
+        directive = str(test[0]).upper()
+        if directive == "NONE":
+            return None
+        if directive == "CMD":
+            # Exec form: quote every argument so Podman's shell sees the same
+            # argv boundaries as docker-compose (e.g. ["sh", "-c", "a && b"]).
+            cmd = " ".join(shlex.quote(str(x)) for x in test[1:])
+        elif directive == "CMD-SHELL":
+            # Shell form: one string already, Podman runs it through sh -c.
+            cmd = " ".join(str(x) for x in test[1:])
+        else:
+            sys.exit(f"healthcheck test: unsupported directive '{test[0]}' "
+                     f"(expected CMD, CMD-SHELL or NONE)")
     else:
         cmd = str(test) if test else None
     if not cmd:
@@ -327,11 +480,29 @@ def parse_healthcheck(hc):
     if hc.get("retries"): out["HealthRetries"] = str(hc["retries"])
     return out
 
-def parse_volume(v, stack, svc, var_prefix, shared=None):
-    # Returns (host_path, target, options, non_fhs:bool, shared_volid:str|None).
+def parse_volume(v, stack, svc, var_prefix, run_as="", run_uid="", shared=None,
+                 named_uses=None, compat=False):
+    # Returns (host_path, target, options, non_fhs, shared_volid, docker_socket).
     # Long-form dicts and short "src:dst[:opts]" strings are both handled.
     if isinstance(v, dict):
-        src, target, opts = v.get("source"), v.get("target"), ""
+        if compat:
+            # 0.1.0 read only source and target from a long-form volume and
+            # ignored every other key (including read_only and type). Keep that
+            # exact output for already-deployed stacks.
+            src, target, opts = v.get("source"), v.get("target"), ""
+        else:
+            unknown = set(v) - {"type", "source", "target", "read_only", "bind",
+                                "volume", "nocopy"}
+            if unknown:
+                sys.exit(f"service '{svc}': volume {v!r}: unsupported option(s): "
+                         + ", ".join(sorted(unknown)))
+            if v.get("type") not in (None, "bind", "volume"):
+                sys.exit(f"service '{svc}': volume {v!r}: unsupported type "
+                         f"'{v.get('type')}'")
+            src, target = v.get("source"), v.get("target")
+            opts = "ro" if v.get("read_only") else ""
+        if not target:
+            sys.exit(f"service '{svc}': volume {v!r}: missing target")
     else:
         parts = str(v).split(":")
         if len(parts) == 1:                       # anonymous volume "/path"
@@ -339,22 +510,44 @@ def parse_volume(v, stack, svc, var_prefix, shared=None):
         else:
             src, target = parts[0], parts[1]
             opts = parts[2] if len(parts) > 2 else ""
+    if src in DOCKER_SOCKET_SOURCES:
+        if compat:
+            # 0.1.0 mounted the host Docker socket as declared; keep that
+            # exact host path for already-deployed stacks.
+            return src, target, opts, False, None, False
+        host = (f"/run/user/{run_uid}/podman/podman.sock" if run_as
+                else "/run/podman/podman.sock")
+        return host, target, opts, False, None, True
     named = bool(src) and not src.startswith(("/", "./", "../", "~"))
     # Shared qcowbind volume: the plugin owns the host-side mount; the bind
     # source is the plugin mountdir/<vol> path, NOT a /var local.
     if named and shared and slug(src) in shared:
         sv = shared[slug(src)]
-        return shared_bind_path(sv), target, opts, False, sv["volid"]
+        return shared_bind_path(sv), target, opts, False, sv["volid"], False
     # Host side always lands under /var (FHS-correct, mutable, backup-able on the LXC).
     if named:
-        host = f"{var_prefix}/{stack}/{svc}/{slug(src)}"
+        # A named volume mounted by several services is ONE volume in compose;
+        # resolving it per service would silently give each its own directory.
+        if not compat and named_uses and named_uses.get(src, 0) > 1:
+            host = f"{var_prefix}/{stack}/{slug(src)}"
+        else:
+            host = f"{var_prefix}/{stack}/{svc}/{slug(src)}"
     elif src:
         host = src if src.startswith("/") else f"{var_prefix}/{stack}/{svc}/{slug(src)}"
     else:
         host = f"{var_prefix}/{stack}/{svc}/{slug(target)}"
     top = target.lstrip("/").split("/")[0] if target else ""
     non_fhs = bool(target) and top not in FHS_OK
-    return host, target, opts, non_fhs, None
+    return host, target, opts, non_fhs, None, False
+
+def volume_source(v):
+    if isinstance(v, dict):
+        return v.get("source")
+    return str(v).split(":")[0]
+
+def uses_docker_socket(spec):
+    return any(volume_source(v) in DOCKER_SOCKET_SOURCES
+               for v in as_list(spec.get("volumes")))
 
 QCOWBIND_DEFAULT_MOUNTDIR = "/mnt/qcowbind"
 
@@ -398,9 +591,45 @@ services = data.get("services") or {}
 if not services:
     sys.exit("no services found in compose file")
 
+if compat:
+    # 0.1.0 dropped these keys silently. An existing deployment is allowed to
+    # keep the historical output (its compose was already accepted that way),
+    # but the loss must be visible. A new stack forced into --compat has no
+    # such history: refuse instead of deploying with a weaker posture.
+    _ignored_isolation = {}
+    for _svc, _spec in services.items():
+        if isinstance(_spec, dict):
+            _keys = sorted(set(_spec) & COMPAT_ISOLATION_KEYS)
+            if _keys:
+                _ignored_isolation[str(_svc)] = _keys
+    if _ignored_isolation:
+        for _svc in sorted(_ignored_isolation):
+            print("WARN: compatibility mode ignores isolation key(s) for "
+                  f"service '{_svc}': {', '.join(_ignored_isolation[_svc])} "
+                  "(0.1.0 behaviour; use --no-compat to apply them)",
+                  file=sys.stderr)
+        if compat_forced and not stack_existing:
+            print("ERROR: --compat refuses to ignore isolation keys on a stack "
+                  "with no prior build evidence; use --no-compat",
+                  file=sys.stderr)
+            sys.exit(1)
+
+# Count named-volume use across services before rendering: a volume mounted by
+# more than one service must resolve to the same host directory (compose
+# semantics). Single-service volumes keep their historical per-service path.
+named_uses = {}
+for _svc, _spec in services.items():
+    for _v in as_list((_spec or {}).get("volumes")):
+        _src = volume_source(_v)
+        if (_src and not str(_src).startswith(("/", "./", "../", "~"))
+                and str(_src) not in DOCKER_SOCKET_SOURCES):
+            named_uses[str(_src)] = named_uses.get(str(_src), 0) + 1
+
 # Resolve short image names for the nested podman: containers-registries.conf
 # ships without unqualified-search-registries in bootc images.
-os.makedirs(os.path.join(ctx, "systemd"), exist_ok=True)
+unit_dir = (os.path.join(ctx, "systemd", "users", run_uid)
+            if run_as else os.path.join(ctx, "systemd"))
+os.makedirs(unit_dir, exist_ok=True)
 os.makedirs(os.path.join(ctx, "tmpfiles"), exist_ok=True)
 # Podman only reads /etc/containers/registries.conf — materialise the
 # image copy into the writable /etc at boot (which is seeded once and
@@ -419,14 +648,378 @@ with open(os.path.join(ctx, "policy.json"), "w") as fh:
 
 network = f"{stack}"
 images, host_dirs, bound, relocations, summary = {}, set(), [], [], []
-# --- network unit -------------------------------------------------------------
-with open(os.path.join(ctx, "systemd", f"{network}.network"), "w") as fh:
-    fh.write("[Unit]\n"
-             f"Description={stack} stack network\n"
-             "[Network]\n"
-             f"NetworkName={network}\n"
-             "[Install]\n"
-             "WantedBy=default.target\n")
+docker_sockets = []
+# --- networks ----------------------------------------------------------------
+top_networks = data.get("networks") or {}
+if not isinstance(top_networks, dict):
+    sys.exit("networks: expected a mapping of network name to settings")
+
+def label_pairs(labels):
+    if labels is None:
+        return []
+    out = []
+    if isinstance(labels, dict):
+        for k, v in labels.items():
+            out.append(f"{k}={'' if v is None else v}")
+    elif isinstance(labels, list):
+        for item in labels:
+            item = str(item)
+            out.append(item if "=" in item else item + "=")
+    else:
+        err(f"labels: expected a mapping or a list, got {type(labels).__name__}")
+    return out
+
+def parse_network(name, declared=None):
+    # Compatibility mode passes {} because 0.1.0 ignored every top-level
+    # network declaration; parsing it there could reject a stack 0.1.0 took.
+    decl = top_networks.get(name) if declared is None else declared
+    if decl is None:
+        decl = {}
+    if not isinstance(decl, dict):
+        err(f"network '{name}': expected a mapping, got {type(decl).__name__}")
+        decl = {}
+    unknown = sorted(set(decl) - NETWORK_KEYS)
+    if unknown:
+        err(f"network '{name}': unsupported option(s): "
+            + ", ".join(unknown)
+            + " (supported: internal, name, driver, external, ipam, labels)")
+    internal = decl.get("internal", False)
+    if not isinstance(internal, bool):
+        err(f"network '{name}': internal must be a boolean")
+        internal = False
+    external = decl.get("external", False)
+    if not isinstance(external, bool):
+        err(f"network '{name}': external must be a boolean")
+        external = False
+    driver = decl.get("driver")
+    if driver is not None:
+        driver = str(driver).strip()
+        if not driver:
+            err(f"network '{name}': driver must not be empty")
+    net_name = decl.get("name")
+    if net_name is not None:
+        net_name = str(net_name).strip()
+        if not net_name:
+            err(f"network '{name}': name must not be empty")
+    unit = stack if name == "default" else f"{stack}-{slug(name)}"
+    if name != "default" and unit == f"{stack}-":
+        err(f"network '{name}': name leaves no usable unit suffix")
+    net_name = net_name or (stack if name == "default" else unit)
+    ipam_driver = ""
+    ipam_config = []
+    ipam = decl.get("ipam")
+    if ipam is not None:
+        if not isinstance(ipam, dict):
+            err(f"network '{name}': ipam must be a mapping")
+        else:
+            unknown = sorted(set(ipam) - {"driver", "config", "options"})
+            if unknown:
+                err(f"network '{name}': ipam: unsupported option(s): "
+                    + ", ".join(unknown))
+            if ipam.get("driver") is not None:
+                ipam_driver = str(ipam["driver"]).strip()
+                if not ipam_driver:
+                    err(f"network '{name}': ipam.driver must not be empty")
+            if ipam.get("options") is not None:
+                err(f"network '{name}': ipam.options is not supported by Quadlet")
+            config = ipam.get("config") or []
+            if not isinstance(config, list):
+                err(f"network '{name}': ipam.config must be a list")
+            else:
+                for c in config:
+                    if not isinstance(c, dict):
+                        err(f"network '{name}': ipam.config entries must be mappings")
+                        continue
+                    unknown = sorted(set(c) - {"subnet", "gateway", "ip_range",
+                                               "aux_addresses"})
+                    if unknown:
+                        err(f"network '{name}': ipam.config: unsupported option(s): "
+                            + ", ".join(unknown))
+                    if c.get("aux_addresses") is not None:
+                        err(f"network '{name}': ipam.config.aux_addresses is not "
+                            "supported by Quadlet")
+                    entry = {}
+                    for k_src, k_dst in (("subnet", "Subnet"),
+                                         ("gateway", "Gateway"),
+                                         ("ip_range", "IPRange")):
+                        if c.get(k_src) is not None:
+                            entry[k_dst] = str(c[k_src])
+                    if entry:
+                        ipam_config.append(entry)
+    labels = label_pairs(decl.get("labels"))
+    if external and (driver or internal or ipam_driver or ipam_config or labels):
+        err(f"network '{name}': external: true means the network is not created; "
+            "remove driver/internal/ipam/labels (they belong to the external network)")
+    return {
+        "key": name, "unit": unit, "network_name": net_name,
+        "internal": internal, "driver": driver, "external": external,
+        "ipam_driver": ipam_driver, "ipam_config": ipam_config,
+        "labels": labels,
+    }
+
+def write_network_unit(spec, description):
+    if spec["external"]:
+        return
+    lines = ["[Unit]", f"Description={description}", "[Network]",
+             f"NetworkName={spec['network_name']}"]
+    if spec["driver"]:
+        lines.append(f"Driver={spec['driver']}")
+    if spec["internal"]:
+        lines.append("Internal=true")
+    if spec["ipam_driver"]:
+        lines.append(f"IPAMDriver={spec['ipam_driver']}")
+    for entry in spec["ipam_config"]:
+        for k in ("Subnet", "Gateway", "IPRange"):
+            if entry.get(k):
+                lines.append(f"{k}={entry[k]}")
+    for label in spec["labels"]:
+        lines.append(f"Label={label}")
+    lines += ["[Install]", "WantedBy=default.target", ""]
+    with open(os.path.join(unit_dir, f"{spec['unit']}.network"), "w") as fh:
+        fh.write("\n".join(lines))
+
+# 0.1.0 ignored top-level networks: compatibility mode must not reject a
+# declaration it never read. New stacks and --no-compat validate and apply all
+# of them.
+if compat:
+    network_specs = {"default": parse_network("default", {})}
+else:
+    network_specs = {"default": parse_network("default")}
+    for _name in top_networks:
+        if _name == "default":
+            continue
+        network_specs[str(_name)] = parse_network(str(_name))
+
+if compat:
+    # 0.1.0 wrote the stack network before validating services, so a rejected
+    # stack still left that file behind. Reproduce the historical context
+    # byte for byte, including that partial output on failure.
+    _legacy = {"key": "default", "unit": stack, "network_name": stack,
+               "internal": False, "driver": None, "external": False,
+               "ipam_driver": "", "ipam_config": [], "labels": []}
+    network_units = [stack]
+    write_network_unit(_legacy, f"{stack} stack network")
+
+def network_ref(name):
+    spec = network_specs.get(str(name))
+    if spec is None:
+        return None
+    return spec["network_name"] if spec["external"] else f"{spec['unit']}.network"
+
+def validate_services():
+    for svc, spec in services.items():
+        if spec is None:
+            spec = {}
+        if not isinstance(spec, dict):
+            err(f"service '{svc}': expected a mapping")
+            continue
+        if compat:
+            # Validate only what 0.1.0 applied; the rest is ignored on purpose.
+            spec = {k: v for k, v in spec.items()
+                    if k not in COMPAT_IGNORED_SERVICE_KEYS}
+        unknown = sorted(set(spec) - SERVICE_KEYS)
+        if unknown:
+            err(f"service '{svc}': unsupported service key(s): "
+                + ", ".join(unknown)
+                + " — compose2bootc refuses to ignore them; remove the key or "
+                  "implement it in the transpiler")
+        if "env_file" in spec:
+            err(f"service '{svc}': env_file is not supported; use environment: "
+                "with ${VAR} references read from the stack env file")
+        if "build" in spec and "image" not in spec:
+            err(f"service '{svc}' uses build: — the first version needs a "
+                "pre-built image:. Build the image first and reference it by "
+                "tag/digest.")
+        if "image" not in spec:
+            err(f"service '{svc}': no image:")
+        cname = spec.get("container_name")
+        if cname is not None:
+            if not isinstance(cname, str) or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9_.-]*", cname):
+                err(f"service '{svc}': invalid container_name {cname!r}")
+        host = spec.get("hostname")
+        if host is not None:
+            if not isinstance(host, str) or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9.-]*", host):
+                err(f"service '{svc}': invalid hostname {host!r}")
+        if "labels" in spec and not isinstance(spec["labels"], (dict, list)):
+            err(f"service '{svc}': labels must be a mapping or a list")
+        if "cpus" in spec:
+            if isinstance(spec["cpus"], bool):
+                err(f"service '{svc}': cpus must be a number")
+            else:
+                try:
+                    if float(spec["cpus"]) <= 0:
+                        err(f"service '{svc}': cpus must be greater than zero")
+                except (TypeError, ValueError):
+                    err(f"service '{svc}': cpus must be a number")
+        if "group_add" in spec:
+            for g in as_list(spec["group_add"]):
+                if not str(g).strip():
+                    err(f"service '{svc}': group_add entries must not be empty")
+        if "runtime" in spec:
+            if not isinstance(spec["runtime"], str) or not spec["runtime"].strip():
+                err(f"service '{svc}': runtime must be a non-empty string")
+        if "expose" in spec:
+            if isinstance(spec["expose"], dict):
+                err(f"service '{svc}': expose must be a list")
+            else:
+                for p in as_list(spec["expose"]):
+                    if not re.fullmatch(
+                            r"\d+(?:-\d+)?(?:/(?:tcp|udp|sctp))?",
+                            str(p).strip()):
+                        err(f"service '{svc}': invalid expose port {p!r}")
+        nets = spec.get("networks")
+        mode = spec.get("network_mode")
+        if nets is not None and mode is not None:
+            err(f"service '{svc}': networks and network_mode are mutually exclusive")
+        if mode is not None:
+            mode = str(mode)
+            if mode.startswith("service:"):
+                target = mode.split(":", 1)[1]
+                if target not in services:
+                    err(f"service '{svc}': network_mode target '{target}' "
+                        "is not a service")
+                if as_list(spec.get("ports")):
+                    err(f"service '{svc}': ports cannot be combined with "
+                        "network_mode")
+            elif mode not in ("host", "none", "bridge"):
+                err(f"service '{svc}': unsupported network_mode '{mode}'")
+        elif nets is not None:
+            if isinstance(nets, dict):
+                for net, opt in nets.items():
+                    net = str(net)
+                    if net != "default" and net not in network_specs:
+                        err(f"service '{svc}': network '{net}' is not declared "
+                            "under top-level networks")
+                    if opt is None:
+                        continue
+                    if not isinstance(opt, dict):
+                        err(f"service '{svc}': networks '{net}': expected a mapping")
+                        continue
+                    unknown = set(opt) - {"aliases", "ipv4_address",
+                                          "ipv6_address", "link_local_ips",
+                                          "priority", "gw_priority",
+                                          "driver_opts", "mac_address"}
+                    if unknown:
+                        err(f"service '{svc}': networks '{net}': unsupported "
+                            "option(s): " + ", ".join(sorted(unknown)))
+                    if opt.get("ipv6_address") is not None:
+                        err(f"service '{svc}': networks '{net}': ipv6_address is "
+                            "not supported (use ipv4_address)")
+                    if opt.get("aliases") is not None:
+                        if not isinstance(opt["aliases"], list):
+                            err(f"service '{svc}': networks '{net}': aliases "
+                                "must be a list")
+                        else:
+                            for a in opt["aliases"]:
+                                if not str(a).strip():
+                                    err(f"service '{svc}': networks '{net}': "
+                                        "aliases entries must not be empty")
+                    if opt.get("ipv4_address") is not None:
+                        try:
+                            ipaddress.IPv4Address(str(opt["ipv4_address"]))
+                        except ValueError:
+                            err(f"service '{svc}': networks '{net}': invalid "
+                                f"ipv4_address {opt['ipv4_address']!r}")
+            elif not isinstance(nets, list):
+                err(f"service '{svc}': networks must be a list or a mapping")
+            else:
+                for net in nets:
+                    net = str(net)
+                    if net == "default":
+                        continue
+                    if net not in network_specs:
+                        err(f"service '{svc}': network '{net}' is not declared "
+                            "under top-level networks")
+        dep = spec.get("depends_on")
+        if isinstance(dep, dict):
+            for d, opt in dep.items():
+                if d not in services:
+                    err(f"service '{svc}': depends_on '{d}' is not a service")
+                if opt is not None and not isinstance(opt, dict):
+                    err(f"service '{svc}': depends_on '{d}': expected a mapping")
+                elif isinstance(opt, dict):
+                    unknown = set(opt) - {"condition", "restart", "required"}
+                    if unknown:
+                        err(f"service '{svc}': depends_on '{d}': unsupported "
+                            "option(s): " + ", ".join(sorted(unknown)))
+                    cond = opt.get("condition", "service_started")
+                    if cond not in ("service_started", "service_healthy",
+                                    "service_completed_successfully"):
+                        err(f"service '{svc}': depends_on '{d}': unsupported "
+                            f"condition '{cond}'")
+        elif dep is not None:
+            for d in as_list(dep):
+                if str(d) not in services:
+                    err(f"service '{svc}': depends_on '{d}' is not a service")
+        if "read_only" in spec and not isinstance(spec["read_only"], bool):
+            err(f"service '{svc}': read_only must be a boolean")
+        if "init" in spec and not isinstance(spec["init"], bool):
+            err(f"service '{svc}': init must be a boolean")
+        if "pids_limit" in spec:
+            if isinstance(spec["pids_limit"], bool):
+                err(f"service '{svc}': pids_limit must be an integer")
+            else:
+                try:
+                    int(spec["pids_limit"])
+                except (TypeError, ValueError):
+                    err(f"service '{svc}': pids_limit must be an integer")
+        if "pull_policy" in spec and str(spec["pull_policy"]) not in (
+                "always", "missing", "never", "newer"):
+            err(f"service '{svc}': unsupported pull_policy "
+                f"'{spec['pull_policy']}' (expected always, missing, never or newer)")
+        userns = spec.get("userns_mode")
+        if userns is not None:
+            userns = str(userns).strip()
+            if not re.fullmatch(r"keep-id(?::uid=\d+(?:,gid=\d+)?)?", userns):
+                err(f"service '{svc}': unsupported userns_mode '{userns}' "
+                    "(compose2bootc implements keep-id[:uid=N[,gid=N]] only)")
+            if not run_as:
+                err(f"service '{svc}': userns_mode '{userns}' requires the "
+                    "rootless service account (drop --root)")
+        if "healthcheck" in spec and spec["healthcheck"] is not None \
+                and not isinstance(spec["healthcheck"], dict):
+            err(f"service '{svc}': healthcheck must be a mapping")
+        if not compat:
+            # 0.1.0 stringified a long-form port and read only source/target
+            # from a long-form volume; accept exactly that in compat mode.
+            for p in as_list(spec.get("ports")):
+                if isinstance(p, dict):
+                    err(f"service '{svc}': long-form ports are not supported; "
+                        "use 'host:container' strings")
+            for v in as_list(spec.get("volumes")):
+                if isinstance(v, dict):
+                    unknown = set(v) - {"type", "source", "target", "read_only",
+                                        "bind", "volume", "nocopy"}
+                    if unknown:
+                        err(f"service '{svc}': volume {v!r}: unsupported "
+                            "option(s): " + ", ".join(sorted(unknown)))
+                    if v.get("type") not in (None, "bind", "volume"):
+                        err(f"service '{svc}': volume {v!r}: unsupported type "
+                            f"'{v.get('type')}'")
+                    if not v.get("target"):
+                        err(f"service '{svc}': volume {v!r}: missing target")
+
+validate_services()
+# Unit-name collisions are validation errors too, not a first-error exit.
+_all_units = []
+for _spec in network_specs.values():
+    if _spec["unit"] in _all_units:
+        err(f"network '{_spec['key']}': unit name '{_spec['unit']}' collides "
+            "with another network")
+    _all_units.append(_spec["unit"])
+flush_errors()
+
+if not compat:
+    network_units = []
+    for _spec in network_specs.values():
+        write_network_unit(
+            _spec,
+            f"{stack} default stack network" if _spec["key"] == "default"
+            else f"{stack} network {_spec['key']}")
+        if not _spec["external"]:
+            network_units.append(_spec["unit"])
 
 # --- shared qcowbind volumes ---------------------------------------------------
 shared = shared_volumes(data.get("volumes"))
@@ -434,43 +1027,281 @@ binds = []
 
 for svc, spec in services.items():
     spec = spec or {}
+    if not isinstance(spec, dict):
+        sys.exit(f"service '{svc}': expected a mapping")
+    unknown = sorted(set(spec) - SERVICE_KEYS)
+    if unknown:
+        sys.exit(f"service '{svc}': unsupported service key(s): "
+                 + ", ".join(unknown)
+                 + " — compose2bootc refuses to ignore them; remove the key or "
+                   "implement it in the transpiler")
     if "build" in spec and "image" not in spec:
         sys.exit(f"service '{svc}' uses build: — the first version needs a pre-built "
                  f"image:. Build the image first and reference it by tag/digest.")
+    if "image" not in spec:
+        sys.exit(f"service '{svc}': no image:")
     image = spec["image"]
     img_alias = slug(image.split("/")[-1].replace(":", "-").replace("@", "-"))
     images[img_alias] = image
 
     lines = ["[Unit]", f"Description={stack} :: {svc}"]
-    for dep in as_list(spec.get("depends_on")) if not isinstance(spec.get("depends_on"), dict) \
-            else list((spec.get("depends_on") or {}).keys()):
-        lines += [f"After={dep}.service", f"Requires={dep}.service"]
+    depends = spec.get("depends_on")
+    if isinstance(depends, dict):
+        for dep, dep_opt in depends.items():
+            if dep not in services:
+                sys.exit(f"service '{svc}': depends_on '{dep}' is not a service")
+            if dep_opt is not None and not isinstance(dep_opt, dict):
+                sys.exit(f"service '{svc}': depends_on '{dep}': expected a mapping")
+            dep_opt = dep_opt or {}
+            unknown = set(dep_opt) - {"condition", "restart", "required"}
+            if unknown:
+                sys.exit(f"service '{svc}': depends_on '{dep}': unsupported "
+                         "option(s): " + ", ".join(sorted(unknown)))
+            condition = dep_opt.get("condition", "service_started")
+            if condition == "service_completed_successfully":
+                if str(services[dep].get("restart", "")) != "no":
+                    sys.exit(f"service '{svc}': depends_on '{dep}': "
+                             "service_completed_successfully needs "
+                             "restart: 'no' on that service")
+            elif condition not in ("service_started", "service_healthy"):
+                sys.exit(f"service '{svc}': depends_on '{dep}': unsupported "
+                         f"condition '{condition}'")
+            lines += [f"After={dep}.service", f"Requires={dep}.service"]
+            if condition == "service_healthy" and not compat:
+                if parse_healthcheck(services[dep].get("healthcheck")):
+                    lines.append(f"# depends_on {dep}: waits for its healthcheck "
+                                 "(Notify=healthy on that unit)")
+                else:
+                    lines.append(f"# depends_on {dep}: service_healthy is ordered, "
+                                 "not waited on (no healthcheck to wait for)")
+    elif depends is not None:
+        for dep in as_list(depends):
+            dep = str(dep)
+            if dep not in services:
+                sys.exit(f"service '{svc}': depends_on '{dep}' is not a service")
+            lines += [f"After={dep}.service", f"Requires={dep}.service"]
+    if uses_docker_socket(spec) and not compat:
+        lines += ["After=podman.socket", "Requires=podman.socket"]
+    # ContainerName follows container_name; NetworkAlias keeps the compose
+    # service name resolvable. Compat mode keeps the 0.1.0 behaviour exactly:
+    # ContainerName is the service name and container_name is ignored.
+    _container_name = str(spec.get("container_name") or svc)
+    if compat:
+        _container_name = svc
+        _alias = None
+    else:
+        _alias = svc if _container_name != svc else None
+    _rt = slug(f"{stack}-{svc}")
     lines += ["", "[Container]",
-              f"ContainerName={svc}",          # preserves compose service-name DNS
-              f"Image={image}",
-              f"Network={network}.network",
-              # bootc-owned store, per logically-bound-images guidance.
-              "GlobalArgs=--storage-opt=additionalimagestore=/usr/lib/bootc/storage"]
+              f"ContainerName={_container_name}",
+              f"Image={image}"]
+    if _alias:
+        lines.append(f"NetworkAlias={_alias}")
+    _hostname = spec.get("hostname")
+    if _hostname is not None and not compat:
+        lines.append(f"HostName={_hostname}")
+    _pull = spec.get("pull_policy")
+    if _pull is not None and not compat:
+        _pull = str(_pull)
+        if _pull not in ("always", "missing", "never", "newer"):
+            sys.exit(f"service '{svc}': unsupported pull_policy '{_pull}' "
+                     "(expected always, missing, never or newer)")
+        lines.append(f"Pull={_pull}")
+    _mode = spec.get("network_mode")
+    _nets = spec.get("networks")
+    if _mode is not None and _nets is not None:
+        sys.exit(f"service '{svc}': networks and network_mode are mutually "
+                 "exclusive")
+    if _mode is not None:
+        _mode = str(_mode)
+        if _mode.startswith("service:"):
+            _target = _mode.split(":", 1)[1]
+            if _target not in services:
+                sys.exit(f"service '{svc}': network_mode target '{_target}' "
+                         "is not a service")
+            if as_list(spec.get("ports")):
+                sys.exit(f"service '{svc}': ports cannot be combined with "
+                         "network_mode")
+            lines.append(f"Network={_target}.container")
+        elif _mode in ("host", "none"):
+            lines.append(f"Network={_mode}")
+        elif _mode == "bridge":
+            if compat:
+                lines.append(f"Network={stack}.network")
+            else:
+                lines.append(f"Network={network_specs['default']['unit']}.network")
+        else:
+            sys.exit(f"service '{svc}': unsupported network_mode '{_mode}'")
+    elif compat:
+        # 0.1.0 layout: the single stack network, top-level networks ignored,
+        # with no extra comment (byte-identical historical output).
+        lines.append(f"Network={stack}.network")
+    else:
+        if _nets is None:
+            _nets = ["default"]
+        if isinstance(_nets, dict):
+            _net_items = _nets.items()
+        elif isinstance(_nets, list):
+            _net_items = [(str(n), None) for n in _nets]
+        else:
+            sys.exit(f"service '{svc}': networks must be a list or a mapping")
+        for _net, _opt in _net_items:
+            _net = str(_net)
+            _ref = network_ref(_net)
+            if _ref is None:
+                sys.exit(f"service '{svc}': network '{_net}' is not declared "
+                         "under top-level networks")
+            _nopts = []
+            if isinstance(_opt, dict):
+                for _a in as_list(_opt.get("aliases")):
+                    _nopts.append(f"alias={_a}")
+                if _opt.get("ipv4_address") is not None:
+                    _nopts.append(f"ip={_opt['ipv4_address']}")
+            if _nopts:
+                _ref += ":" + ",".join(_nopts)
+            lines.append(f"Network={_ref}")
+    if not run_as:
+        # bootc-owned store, per logically-bound-images guidance. A rootless
+        # user cannot write there: it keeps its own graphroot in $HOME.
+        lines.append(
+            "GlobalArgs=--storage-opt=additionalimagestore=/usr/lib/bootc/storage")
     _envm = host_env(stack, spec, os.path.dirname(compose_path))
-    for p in as_list(spec.get("ports")):
+    _ports = [] if (compat and _mode == "host") else as_list(spec.get("ports"))
+    for p in _ports:
+        if isinstance(p, dict):
+            if not compat:
+                sys.exit(f"service '{svc}': long-form ports are not supported; "
+                         "use 'host:container' strings")
+            # 0.1.0 stringified the mapping and emitted it verbatim; keep that
+            # historical output for already-deployed stacks.
+            lines.append(f"PublishPort={resolve_publish(str(p), _envm)}")
+            continue
         lines.append(f"PublishPort={resolve_publish(p, _envm)}")
+    if not compat:
+        for _label in label_pairs(spec.get("labels")):
+            lines.append(f"Label={_label}")
+        _podman_args = []
+        if spec.get("cpus") is not None:
+            _podman_args.append(f"--cpus={spec['cpus']}")
+        if spec.get("runtime") is not None:
+            _podman_args.append(f"--runtime={spec['runtime']}")
+        for _exp in as_list(spec.get("expose")):
+            _podman_args.append(f"--expose={str(_exp).strip()}")
+        if _podman_args:
+            lines.append("PodmanArgs=" + " ".join(_podman_args))
+        for _g in as_list(spec.get("group_add")):
+            lines.append(f"GroupAdd={_g}")
+        _caps = [str(c) for c in as_list(spec.get("cap_drop"))]
+        if _caps:
+            lines.append("DropCapability=" + " ".join(_caps))
+        _caps = [str(c) for c in as_list(spec.get("cap_add"))]
+        if _caps:
+            lines.append("AddCapability=" + " ".join(_caps))
+    _nnp = False
+    for _opt in ([] if compat else as_list(spec.get("security_opt"))):
+        _opt = str(_opt).strip()
+        if _opt in ("no-new-privileges", "no-new-privileges:true"):
+            _nnp = True
+        elif _opt == "no-new-privileges:false":
+            pass
+        else:
+            sys.exit(f"service '{svc}': unsupported security_opt '{_opt}' "
+                     "(compose2bootc implements no-new-privileges only)")
+    if _nnp:
+        lines.append("NoNewPrivileges=true")
+    _ro = spec.get("read_only")
+    if _ro is not None and not compat:
+        if not isinstance(_ro, bool):
+            sys.exit(f"service '{svc}': read_only must be a boolean")
+        if _ro:
+            # compose read_only leaves only the declared tmpfs writable;
+            # Quadlet would otherwise add a writable tmpfs on /run,/tmp,/var/tmp.
+            lines += ["ReadOnly=true", "ReadOnlyTmpfs=false"]
+    if not compat:
+        for _t in as_list(spec.get("tmpfs")):
+            lines.append(f"Tmpfs={_t}")
+    _pl = spec.get("pids_limit")
+    if _pl is not None and not compat:
+        if isinstance(_pl, bool):
+            sys.exit(f"service '{svc}': pids_limit must be an integer")
+        try:
+            int(_pl)
+        except (TypeError, ValueError):
+            sys.exit(f"service '{svc}': pids_limit must be an integer")
+        lines.append(f"PidsLimit={_pl}")
+    if spec.get("mem_limit") is not None and not compat:
+        # Memory= is unknown to older Quadlet (Debian 5.4), which then drops
+        # the whole unit; the podman option works everywhere.
+        lines.append(f"PodmanArgs=--memory={spec['mem_limit']}")
+    if spec.get("shm_size") is not None and not compat:
+        lines.append(f"ShmSize={spec['shm_size']}")
+    if spec.get("user") is not None and not compat:
+        lines.append(f"User={spec['user']}")
+    _userns = spec.get("userns_mode")
+    if _userns is not None and not compat:
+        _userns = str(_userns).strip()
+        if not re.fullmatch(r"keep-id(?::uid=\d+(?:,gid=\d+)?)?", _userns):
+            sys.exit(f"service '{svc}': unsupported userns_mode '{_userns}' "
+                     "(compose2bootc implements keep-id[:uid=N[,gid=N]] only)")
+        if not run_as:
+            sys.exit(f"service '{svc}': userns_mode '{_userns}' requires the "
+                     "rootless service account (drop --root)")
+        lines.append(f"UserNS={_userns}")
+    _init = spec.get("init")
+    if _init is not None and not compat:
+        if not isinstance(_init, bool):
+            sys.exit(f"service '{svc}': init must be a boolean")
+        if _init:
+            lines.append("RunInit=true")
+    if not compat:
+        for _dns in as_list(spec.get("dns")):
+            lines.append(f"DNS={_dns}")
     _unresolved = []
+    _env_pre = None
     for e in env_pairs(spec.get("environment")):
         if "${" in e:
-            _unresolved.append(e.split("=", 1)[0])
+            _key = e.split("=", 1)[0]
+            if _key and _key not in _unresolved:
+                _unresolved.append(_key)
         else:
+            # systemd unit parsing needs the value quoted when it contains
+            # whitespace, quotes or a backslash (0.1.0 behaviour).
+            if re.search(r'[\s"\\]', e):
+                e = '"' + e.replace("\\", "\\\\").replace('"', '\\"') + '"'
             lines.append(f"Environment={e}")
     if _unresolved:
-        # Secrets stay OUT of the image: quadlet reads them from a per-host
-        # env file provisioned at CT runtime (GUEST_CONF_ROOT/<stack>.env,
-        # /etc/compose2bootc by default). The host path may be elsewhere: the
-        # smoke test maps this guest path back through CONF_ROOT.
         lines.append(f"# unresolved (host env file): " + ", ".join(_unresolved))
-        lines.append(f"EnvironmentFile={guest_conf}/{stack}.env")
+        if compat:
+            # 0.1.0 loaded the single stack-wide env file into every service.
+            # Compatibility output must stay byte-identical.
+            lines.append(f"EnvironmentFile={conf_env}")
+        else:
+            # Secrets stay OUT of the image. The operator still maintains the
+            # one stack-wide /etc/compose2bootc/<stack>.env; at each container
+            # start filter-env copies only the variables this service
+            # references into a per-service runtime file, so no service can
+            # read another's secrets. This is opt-in for already-deployed
+            # stacks: --no-compat.
+            _env_dst = (f"/run/user/{run_uid}/{_rt}/env"
+                        if run_as else f"/run/{_rt}/env")
+            # ExecStartPre is a systemd [Service] key, not a Quadlet
+            # [Container] key (Quadlet rejects it there). The filter runs on
+            # the bootc host, where the image installed the helper, before
+            # podman reads the file.
+            _env_pre = ("ExecStartPre=/usr/libexec/compose2bootc/filter-env "
+                        f"{conf_env} {_env_dst} "
+                        + " ".join(_unresolved))
+            lines.append(f"EnvironmentFile={_env_dst}")
     for v in as_list(spec.get("volumes")):
-        host, target, opts, non_fhs, svolid = parse_volume(v, stack, svc, var_prefix, shared)
+        host, target, opts, non_fhs, svolid, dsock = parse_volume(
+            v, stack, svc, var_prefix, run_as, run_uid, shared, named_uses,
+            compat)
         suffix = f":{opts}" if opts else ""
         lines.append(f"Volume={host}:{target}{suffix}")
+        if dsock:
+            docker_sockets.append((svc, target, host))
+            # The socket is runtime state, not persistent stack data.
+            continue
         if svolid:
             # Shared qcowbind volume: source lives on the qcowbind storage,
             # mounted host-side by the plugin. No /var tmpfiles dir, and the
@@ -485,26 +1316,61 @@ for svc, spec in services.items():
         lines.append(f"HealthCmd={hc['cmd']}")
         for k in ("HealthInterval", "HealthTimeout", "HealthStartPeriod", "HealthRetries"):
             if hc.get(k): lines.append(f"{k}={hc[k]}")
+    # A service another one waits on with service_healthy reports ready to
+    # systemd only once its healthcheck passes.
+    waited = bool(hc) and not compat and any(
+        isinstance(o.get("depends_on"), dict)
+        and (o["depends_on"].get(svc) or {}).get("condition") == "service_healthy"
+        for o in services.values())
+    if waited:
+        lines.append("Notify=healthy")
     cmd = spec.get("command")
     _exec = None
     _ep = spec.get("entrypoint")
+    for _a in as_list(cmd) + as_list(_ep):
+        if "\n" in str(_a).strip():
+            sys.exit(f"service '{svc}': multi-line command/entrypoint argument "
+                     "cannot be written to a unit; join it with ';'")
+
+    def _q(a):
+        a = str(a)
+        if a and not re.search(r'[\s"\'\\]', a):
+            return a
+        return '"' + a.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
     if _ep is not None:
-        _parts = [_ep] if isinstance(_ep, str) else [x for x in _ep if str(x).strip()]
+        _parts = ([_ep] if isinstance(_ep, str)
+                  else [_q(x) for x in _ep if str(x).strip()])
         if cmd is not None:
-            _parts.append(cmd if isinstance(cmd, str) else " ".join(map(str, cmd)))
+            _parts.append(cmd if isinstance(cmd, str)
+                          else " ".join(_q(a) for a in cmd))
         _exec = " ".join(_parts) if not isinstance(_ep, str) or cmd is None else \
                 (_ep + (" " + cmd if cmd else ""))
     elif cmd is not None:
-        _exec = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
+        _exec = cmd if isinstance(cmd, str) else " ".join(_q(a) for a in cmd)
     if _exec is not None:
         lines.append("Exec=" + _exec.strip())
 
     restart = str(spec.get("restart", "on-failure"))
     restart = "always" if restart in ("always", "unless-stopped") else \
               ("on-failure" if restart == "on-failure" else "no")
-    lines += ["", "[Service]", f"Restart={restart}", "", "[Install]", "WantedBy=default.target", ""]
+    lines += ["", "[Service]", f"Restart={restart}"]
+    # A one-shot another service waits on: "started" means "exited 0".
+    if any(isinstance(o.get("depends_on"), dict)
+           and (o["depends_on"].get(svc) or {}).get("condition")
+           == "service_completed_successfully"
+           for o in services.values()):
+        lines += ["Type=oneshot", "RemainAfterExit=yes",
+                  "TimeoutStartSec=1800"]
+    if waited:
+        # systemd's default (90s) is shorter than a slow first start.
+        lines.append("TimeoutStartSec=900")
+    if _unresolved and not compat:
+        lines.append(f"RuntimeDirectory={_rt}")
+        lines.append(_env_pre)
+    lines += ["", "[Install]", "WantedBy=default.target", ""]
 
-    with open(os.path.join(ctx, "systemd", f"{svc}.container"), "w") as fh:
+    with open(os.path.join(unit_dir, f"{svc}.container"), "w") as fh:
         fh.write("\n".join(lines))
     # bootc parses the Image= field of a .container as well as a .image, so binding
     # the .container itself avoids a redundant .image puller that would double-pull
@@ -513,12 +1379,35 @@ for svc, spec in services.items():
     summary.append({"service": svc, "image": image})
 
 # --- tmpfiles: create the /var host directories on the LXC --------------------
+owner = f"{run_as} {run_as}" if run_as else "root root"
 with open(os.path.join(ctx, "tmpfiles", f"{stack}.conf"), "w") as fh:
     fh.write(f"# Persistent data for the {stack} stack (FHS-correct, under /var).\n")
-    fh.write(f"d {var_prefix}/{stack} 0755 root root -\n")
-    for d in sorted(host_dirs):
-        if d.startswith(var_prefix):
-            fh.write(f"d {d} 0755 root root -\n")
+    fh.write(f"d {var_prefix}/{stack} 0755 {owner} -\n")
+    wanted = {d for d in host_dirs if d.startswith(var_prefix)}
+    if run_as:
+        # Every intermediate directory belongs to the user too: a root-owned
+        # one makes tmpfiles refuse the path below it (unsafe transition).
+        for d in list(wanted):
+            parent = os.path.dirname(d)
+            while parent.startswith(f"{var_prefix}/{stack}/"):
+                wanted.add(parent)
+                parent = os.path.dirname(parent)
+    # A volume directory belongs to whatever the container made of it: images
+    # chown their data to their own UID, and re-applying owner or mode at every
+    # boot takes it back. The ":" prefix applies them on creation only.
+    created_owner = " ".join(f":{part}" for part in owner.split())
+    for d in sorted(wanted):
+        if d in host_dirs:
+            fh.write(f"d {d} :0755 {created_owner} -\n")
+        else:
+            fh.write(f"d {d} 0755 {owner} -\n")
+    if run_as:
+        # Lingering starts the user manager at boot - it is what reads the
+        # user Quadlets; the per-host env file must be readable by the user.
+        fh.write(f"f /var/lib/systemd/linger/{run_as} 0644 root root -\n")
+        fh.write(f"z {conf_env} 0640 root {run_as} -\n")
+        # /var is not seeded from the image: restore the account home.
+        fh.write(f"C /var/home/{run_as} - - - - /usr/share/factory/var/home/{run_as}\n")
 
 # --- relocation report --------------------------------------------------------
 with open(os.path.join(ctx, "RELOCATIONS.txt"), "w") as fh:
@@ -545,11 +1434,121 @@ with open(os.path.join(ctx, "SHARED-VOLUMES.txt"), "w") as fh:
     else:
         fh.write("No shared volumes declared.\n")
 
+# --- Docker socket mapping ----------------------------------------------------
+# Only report a file when there is a mapping: existing stacks without a Docker
+# socket keep their generated tree unchanged on upgrade.
+if docker_sockets:
+    with open(os.path.join(ctx, "DOCKER-SOCKETS.txt"), "w") as fh:
+        fh.write("Docker socket mounts translated to the Podman API socket.\n\n")
+        for svc_name, target, host in docker_sockets:
+            fh.write(f"  {svc_name}: {target} -> {host}\n")
+        fh.write("\nThe image enables podman.socket; each unit Requires= it.\n")
+
+# --- per-service env filter ---------------------------------------------------
+# The operator keeps one stack-wide env file (backward compatible). This helper
+# copies only the keys a unit references into its own runtime env file, so a
+# service cannot read another service's secrets through --env-file.
+FILTER_ENV = r"""#!/bin/sh
+set -eu
+if [ "$#" -lt 2 ]; then
+  echo "usage: filter-env <source> <destination> [KEY...]" >&2
+  exit 2
+fi
+src=$1
+dst=$2
+shift 2
+umask 077
+mkdir -p "$(dirname "$dst")"
+tmp="${dst}.tmp.$$"
+: > "$tmp"
+for key in "$@"; do
+  case "$key" in
+    ""|*[!A-Za-z0-9_]*)
+      echo "compose2bootc: invalid environment key '$key'" >&2
+      rm -f "$tmp"
+      exit 2
+      ;;
+  esac
+  line=""
+  while IFS= read -r candidate; do
+    case "$candidate" in
+      "$key="*)
+        line=$candidate
+        break
+        ;;
+    esac
+  done < "$src"
+  if [ -n "$line" ]; then
+    printf '%s\n' "$line" >> "$tmp"
+  else
+    echo "compose2bootc: WARN: '$key' is not set in $src; omitted" >&2
+  fi
+done
+mv -f "$tmp" "$dst"
+chmod 0600 "$dst"
+"""
+if not compat:
+    _filter_path = os.path.join(ctx, "filter-env")
+    with open(_filter_path, "w") as fh:
+        fh.write(FILTER_ENV)
+    os.chmod(_filter_path, 0o755)
+
 # --- Containerfile ------------------------------------------------------------
 RULE = "#" * 85
+# The rootless generator only searches /etc/containers/systemd/users[/<uid>];
+# anything under /usr/share/containers/systemd, users/ included, is loaded by
+# the ROOT generator and would run the services as root.
+quadlet_dir = ("/etc/containers/systemd" if run_as
+               else "/usr/share/containers/systemd")
+bound_src = f"{quadlet_dir}/users/{run_uid}/" if run_as else f"{quadlet_dir}/"
 bound_ln = " \\\n".join(
-    f"    && ln -s /usr/share/containers/systemd/{b} /usr/lib/bootc/bound-images.d/{b}"
+    f"    && ln -s {bound_src}{b} /usr/lib/bootc/bound-images.d/{b}"
     for b in bound)
+socket_global_run = ("RUN systemctl --global enable podman.socket\n"
+                     if (run_as and docker_sockets) else "")
+socket_system_run = ("RUN systemctl enable podman.socket\n"
+                     if (not run_as and docker_sockets) else "")
+rootless_block = ""
+if run_as:
+    # Rootless services need uidmap (newuidmap/newgidmap), and the service
+    # account must own a subordinate-id range INSIDE the unprivileged CT's
+    # 0-65535 window: the conventional 100000+ range is written to uid_map
+    # outside it and newuidmap fails with EPERM. Subordinate IDs are not uids
+    # of the CT, so the two halves around the account's own uid cover the
+    # window without overlapping it. fuse-overlayfs is the only working
+    # storage driver a rootless user has inside an LXC.
+    lo = max(1, int(run_uid) - 1)
+    hi = min(65535, int(run_uid) + 1)
+    rootless_block = f"""
+{RULE}
+# Service account: every stack service runs as it, rootless
+{RULE}
+RUN useradd --create-home --shell /bin/bash --uid {run_uid} --user-group {run_as} \\
+    && usermod --append --groups sudo {run_as} \\
+    && usermod --add-subuids 1-{lo} --add-subgids 1-{lo} {run_as} \\
+    && usermod --add-subuids {hi}-65535 --add-subgids {hi}-65535 {run_as} \\
+    && for f in /etc/subuid /etc/subgid; do \\
+         awk -F: 'NF<3 || ($2>=1 && $2+$3-1<=65535)' "$f" > "$f.new" \\
+         && cat "$f.new" > "$f" && rm -f "$f.new"; \\
+       done \\
+    && mkdir -p /home/{run_as}/.config/containers \\
+    && printf '%s\\n' '[storage]' 'driver = \"overlay\"' '[storage.options]' \\
+         'mount_program = \"/usr/bin/fuse-overlayfs\"' \\
+         > /home/{run_as}/.config/containers/storage.conf \\
+    && chown -R {run_as}:{run_as} /home/{run_as}/.config \\
+    && mkdir -p /usr/share/factory/var/home \\
+    && cp -a /home/{run_as} /usr/share/factory/var/home/
+{socket_global_run}# The password hash is a build secret: never in the context nor the history.
+RUN --mount=type=secret,id=c2b-chpasswd \\
+    : account-revision={run_rev} \\
+    && chpasswd --encrypted < /run/secrets/c2b-chpasswd
+"""
+extra_pkgs = " uidmap sudo" if run_as else ""
+# The filtering helper is part of the opt-in current layout only: compatibility
+# output must match 0.1.0 byte for byte.
+filter_env_copy = ("" if compat else
+                   "COPY ./filter-env /usr/libexec/compose2bootc/filter-env\n"
+                   "RUN chmod 0755 /usr/libexec/compose2bootc/filter-env\n")
 cf = f"""{RULE}
 # Base image
 {RULE}
@@ -570,16 +1569,16 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 {RULE}
 RUN apt update \\
     && apt install -y --no-install-recommends \\
-        podman catatonit fuse-overlayfs passt netavark aardvark-dns \\
+        podman catatonit fuse-overlayfs passt netavark aardvark-dns{extra_pkgs} \\
     && apt clean \\
     && rm -rf /var/lib/apt/lists/*
-
-{RULE}
+{socket_system_run}
+{rootless_block}{RULE}
 # Stack Quadlets (generated from the compose file)
 {RULE}
-COPY ./systemd/ /usr/share/containers/systemd/
+COPY ./systemd/ {quadlet_dir}/
 COPY ./tmpfiles/ /usr/lib/tmpfiles.d/
-COPY ./registries.conf /usr/share/containers/registries.conf
+{filter_env_copy}COPY ./registries.conf /usr/share/containers/registries.conf
 COPY ./policy.json /usr/share/containers/policy.json
 # /usr/share (not /etc): the writable /etc layer is seeded once and persists
 # across updates — this file must follow the image.
@@ -616,15 +1615,32 @@ with open(os.path.join(ctx, "Containerfile"), "w") as fh:
 print(json.dumps({"stack": stack, "network": network,
                   "services": summary, "images": images,
                   "relocations": len(relocations),
-                  "shared_volumes": len(shared), "shared_binds": len(binds)}))
+                  "shared_volumes": len(shared), "shared_binds": len(binds),
+                  "networks": len(network_units),
+                  "docker_sockets": len(docker_sockets)}))
 PYEOF
   python3 "${py}" "${compose}" "${stack}" "${base}" "${ctx}" \
-    "${FHS_VAR_PREFIX}" "${GUEST_CONF_ROOT}"
+    "${FHS_VAR_PREFIX}" "${run_as}" "${run_uid}" "${run_rev}" "${compat}" \
+    "${stack_existing}" "${COMPAT_EXPLICIT}" "${GUEST_CONF_ROOT}"
 }
 
 ######################################################################
 # Subcommand: generate / convert
 ######################################################################
+
+#######################################
+# Reject a stack name that cannot be used as a single path component: it
+# names files under CONF_ROOT and a directory under STATE_ROOT that is
+# removed on each run.
+# Arguments:
+#   $1 - stack name
+# Returns:
+#   Exits 1 (via die) on an invalid name.
+#######################################
+check_stack_name() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] \
+    || die "invalid stack name '$1' (letters, digits, '_', '.', '-')"
+}
 
 #######################################
 # Resolve the stack name from --name or the compose directory.
@@ -637,14 +1653,212 @@ PYEOF
 #######################################
 resolve_name() {
   local compose="$1"
-  if [ -n "${NAME}" ]; then
-    printf '%s' "${NAME}"
-    return
+  local name="${NAME}" dir
+  if [ -z "${name}" ]; then
+    dir="$(cd "$(dirname "${compose}")" && pwd)"
+    name="$(basename "${dir}" | tr '[:upper:]' '[:lower:]' \
+      | tr -c 'a-z0-9-' '-' | sed 's/^-*//;s/-*$//')"
+    [ -n "${name}" ] || die "could not derive a stack name; pass --name"
   fi
-  local dir
-  dir="$(cd "$(dirname "${compose}")" && pwd)"
-  printf '%s' "$(basename "${dir}" | tr '[:upper:]' '[:lower:]' \
-    | tr -c 'a-z0-9-' '-' | sed 's/^-*//;s/-*$//')"
+  check_stack_name "${name}"
+  printf '%s' "${name}"
+}
+
+#######################################
+# Resolve the service account of a stack: reuse the saved one, else ask on
+# the terminal. Nothing is written here: save_account persists the result
+# once the caller knows the run is valid. The password only travels through
+# shell builtins and stdin; only its SHA-512 crypt hash is kept.
+# Globals:
+#   CONF_ROOT, DEFAULT_UID, RUN_AS, RUN_UID
+#   ACC_NAME, ACC_UID, ACC_REV, ACC_HASH, ACC_SAVE (set)
+# Arguments:
+#   $1 - stack name
+# Returns:
+#   Exits 1 (via die) on invalid input, or when a prompt is needed without
+#   a terminal.
+#######################################
+resolve_account() {
+  local stack="$1" file="${CONF_ROOT}/$1.account"
+  local name="" uid="" rev="" hash="" pass="" again="" save=0
+  if [ -f "${file}" ]; then
+    IFS=: read -r name uid rev hash <"${file}" \
+      || die "unreadable account file: ${file}"
+    if [ -n "${RUN_AS}" ] && [ "${RUN_AS}" != "${name}" ]; then
+      name="${RUN_AS}" hash=""
+    fi
+  else
+    name="${RUN_AS}"
+  fi
+  if [ -z "${hash}" ]; then
+    [ -t 0 ] || die "no saved account for stack '${stack}' (${file}) and no" \
+      "terminal to ask for it: run '${PROG} generate' or 'install-timer'" \
+      "once on a terminal, or pass --root"
+    if [ -z "${name}" ]; then
+      read -rp "User name for stack '${stack}': " name || die "no user name"
+    fi
+  fi
+  if [ -n "${RUN_UID}" ] && [ "${RUN_UID}" != "${uid}" ]; then
+    uid="${RUN_UID}" save=1
+  fi
+  uid="${uid:-${DEFAULT_UID}}"
+  [[ "${name}" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "${name}" != root ]] \
+    || die "invalid user name '${name}' (use --root for root mode)"
+  [[ "${uid}" =~ ^[1-9][0-9]{3,4}$ ]] && [ "${uid}" -le 60000 ] \
+    || die "invalid uid '${uid}' (expected 1000-60000)"
+  if [ -z "${hash}" ]; then
+    need openssl openssl
+    IFS= read -rsp "Password for '${name}': " pass || die "no password"
+    printf '\n' >&2
+    IFS= read -rsp "Password again: " again || die "no password"
+    printf '\n' >&2
+    [ -n "${pass}" ] || die "empty password refused"
+    [ "${pass}" = "${again}" ] || die "passwords do not match"
+    hash="$(printf '%s\n' "${pass}" | openssl passwd -6 -stdin)"
+    pass="" again=""
+    rev="$(openssl rand -hex 8)"
+    save=1
+  fi
+  ACC_NAME="${name}" ACC_UID="${uid}" ACC_REV="${rev}"
+  ACC_HASH="${hash}" ACC_SAVE="${save}"
+}
+
+#######################################
+# Persist the account resolved by resolve_account when it is new or changed.
+# Globals:
+#   CONF_ROOT, ACC_NAME, ACC_UID, ACC_REV, ACC_HASH, ACC_SAVE
+# Arguments:
+#   $1 - stack name
+#######################################
+save_account() {
+  local file="${CONF_ROOT}/$1.account"
+  [ "${ACC_SAVE}" -eq 1 ] || return 0
+  mkdir -p "${CONF_ROOT}"
+  (
+    umask 077
+    printf '%s:%s:%s:%s\n' "${ACC_NAME}" "${ACC_UID}" "${ACC_REV}" \
+      "${ACC_HASH}" >"${file}.new"
+  )
+  mv -f "${file}.new" "${file}"
+}
+
+#######################################
+# Resolve rootful/rootless and historical-compat for a stack.
+#
+# An already-deployed rootful stack must keep its rootful system Quadlets and
+# its historical single-network layout: the 0.1.0 generator created no
+# /etc/compose2bootc/<stack>.account, so the rootless default would otherwise
+# flip every existing deployment on upgrade. A new stack is rootless.
+# Globals:
+#   STATE_ROOT, CONF_ROOT, RUN_ROOT, RUN_ROOT_EXPLICIT, COMPAT,
+#   COMPAT_EXPLICIT, STACK_EXISTING (read/written)
+# Arguments:
+#   $1 - stack name
+# Returns:
+#   Exits 1 (via die) on an invalid mode file or an impossible compat request.
+#######################################
+resolve_mode() {
+  local stack="$1" mode="" existing=0 saved_compat="" marker=0
+  local stack_dir="${STATE_ROOT}/${stack}"
+  local compat_file="${CONF_ROOT}/${stack}.compat"
+  # Real prior-build evidence, independent of which branch picks the mode.
+  if [ -f "${stack_dir}/context/Containerfile" ] \
+      || compgen -G "${stack_dir}/*.payload.env" >/dev/null \
+      || { [ -f "${CONF_ROOT}/${stack}.env" ] \
+           && grep -q '^COMPOSE=' "${CONF_ROOT}/${stack}.env"; }; then
+    marker=1
+  fi
+  if [ -f "${compat_file}" ]; then
+    saved_compat="$(<"${compat_file}")"
+    case "${saved_compat}" in
+      0|1) ;;
+      *) die "invalid compat file ${compat_file}: '${saved_compat}'" ;;
+    esac
+  fi
+  if [ -f "${CONF_ROOT}/${stack}.mode" ]; then
+    mode="$(<"${CONF_ROOT}/${stack}.mode")"
+    case "${mode}" in
+      root)
+        RUN_ROOT=1
+        existing=1
+        ;;
+      rootless)
+        RUN_ROOT=0
+        existing=1
+        ;;
+      *)
+        die "invalid mode file ${CONF_ROOT}/${stack}.mode: '${mode}'"
+        ;;
+    esac
+  elif [ -f "${CONF_ROOT}/${stack}.account" ]; then
+    RUN_ROOT=0
+  elif [ "${marker}" -eq 1 ]; then
+    # A lone docker-compose.yml (the standard scp+publish staging step) or a
+    # secrets-only env file is NOT evidence: treating those as deployed would
+    # silently force a new stack into the compatibility path and drop its
+    # isolation keys.
+    RUN_ROOT=1
+    existing=1
+  else
+    RUN_ROOT=0
+  fi
+  # Markers also count when .account or .mode picked the mode above, and a
+  # saved .compat is a prior operator choice.
+  if [ "${marker}" -eq 1 ] || [ -f "${compat_file}" ]; then
+    existing=1
+  fi
+  case "${RUN_ROOT_EXPLICIT}" in
+    1) RUN_ROOT=1 ;;
+    2)
+      RUN_ROOT=0
+      existing=0
+      # Migrating to rootless overrides a saved historical layout.
+      saved_compat=""
+      ;;
+  esac
+  if [ "${COMPAT_EXPLICIT}" -eq 0 ]; then
+    case "${saved_compat}" in
+      1) COMPAT=1 ;;
+      0) COMPAT=0 ;;
+      *)
+        if [ "${existing}" -eq 1 ] && [ "${RUN_ROOT}" -eq 1 ]; then
+          COMPAT=1
+        else
+          COMPAT=0
+        fi
+        ;;
+    esac
+  fi
+  if [ "${COMPAT}" -eq 1 ] && [ "${RUN_ROOT}" -eq 0 ]; then
+    die "--compat requires rootful system Quadlets (pass --root)"
+  fi
+  if [ "${COMPAT}" -eq 1 ] && [ "${COMPAT_EXPLICIT}" -eq 0 ]; then
+    info "stack '${stack}': existing deployment detected; keeping rootful historical mode"
+  fi
+  STACK_EXISTING="${existing}"
+}
+
+#######################################
+# Persist the resolved mode and layout so later and timer rebuilds cannot flip
+# them.
+# Globals:
+#   CONF_ROOT, RUN_ROOT, COMPAT
+# Arguments:
+#   $1 - stack name
+#######################################
+save_mode() {
+  local stack="$1" file="${CONF_ROOT}/$1.mode" mode="rootless"
+  local compat_file="${CONF_ROOT}/$1.compat"
+  [ "${RUN_ROOT}" -eq 1 ] && mode="root"
+  mkdir -p "${CONF_ROOT}"
+  printf '%s\n' "${mode}" >"${file}.new"
+  chmod 0644 "${file}.new"
+  mv -f "${file}.new" "${file}"
+  # Persist the layout too: --no-compat on an existing rootful stack must not
+  # be undone by the next run's auto-detection.
+  printf '%s\n' "${COMPAT}" >"${compat_file}.new"
+  chmod 0644 "${compat_file}.new"
+  mv -f "${compat_file}.new" "${compat_file}"
 }
 
 #######################################
@@ -665,12 +1879,22 @@ do_generate() {
   local stack
   stack="$(resolve_name "${compose}")"
   [ -n "${stack}" ] || die "could not derive a stack name; pass --name"
+  resolve_mode "${stack}"
   local ctx="${WORKDIR:-${STATE_ROOT}/${stack}/context}"
   rm -rf "${ctx}"
   mkdir -p "${ctx}"
   info "transpiling '${compose}' -> ${ctx} (stack: ${stack})"
   local summary
-  summary="$(render_context "${compose}" "${stack}" "${BASE}" "${ctx}")"
+  local run_as="" run_uid="" run_rev=""
+  if [ "${RUN_ROOT}" -eq 0 ]; then
+    resolve_account "${stack}"
+    run_as="${ACC_NAME}" run_uid="${ACC_UID}" run_rev="${ACC_REV}"
+  fi
+  summary="$(render_context "${compose}" "${stack}" "${BASE}" "${ctx}" \
+    "${run_as}" "${run_uid}" "${run_rev}" "${COMPAT}" \
+    "${STACK_EXISTING}" "${COMPAT_EXPLICIT}")"
+  save_mode "${stack}"
+  [ "${RUN_ROOT}" -ne 0 ] || save_account "${stack}"
   dbg "summary: ${summary}"
   local nsvc nreloc
   nsvc="$(
@@ -699,11 +1923,33 @@ do_generate() {
 #######################################
 do_build() {
   local ctx="$1" stack="$2"
+  check_stack_name "${stack}"
   require_builder
   local ref="${REGISTRY:-localhost/${stack}:latest}"
   info "building ${ref} from ${ctx}"
   # --format docker so HEALTHCHECK/SHELL directives are honoured (as in the CI).
-  "${BUILDER}" build --format docker -t "${ref}" "${ctx}"
+  local -a secret_opts=()
+  local secret="" rc=0
+  if grep -q 'id=c2b-chpasswd' "${ctx}/Containerfile"; then
+    local account="${CONF_ROOT}/${stack}.account" name uid rev hash
+    [ -f "${account}" ] \
+      || die "no saved account for stack '${stack}' (${account}); pass --name"
+    IFS=: read -r name uid rev hash <"${account}"
+    secret="$(mktemp /tmp/${PROG}.secret.XXXXXX)" # mktemp creates it 0600
+    # shellcheck disable=SC2064  # expand ${secret} now
+    trap "rm -f '${secret}'" EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    printf '%s:%s\n' "${name}" "${hash}" >"${secret}"
+    secret_opts=(--secret "id=c2b-chpasswd,src=${secret}")
+  fi
+  "${BUILDER}" build --format docker "${secret_opts[@]}" -t "${ref}" "${ctx}" \
+    || rc=$?
+  if [ -n "${secret}" ]; then
+    rm -f "${secret}"
+    trap - EXIT INT TERM
+  fi
+  [ "${rc}" -eq 0 ] || die "build of ${ref} failed (exit ${rc})"
   info "built ${ref}"
   IMAGE_OUT="${ref}"
 }
@@ -724,7 +1970,7 @@ do_build() {
 _test_cleanup() {
   local tmp="$1" net="${2:-}"
   # shellcheck disable=SC2046  # intentional word-splitting: one id per line
-  podman rm -f -i $(cat "${tmp}/ids" 2>/dev/null) >/dev/null 2>&1 || true
+  podman rm -f --depend $(cat "${tmp}/ids" 2>/dev/null) >/dev/null 2>&1 || true
   if [ -n "${net}" ]; then
     podman network rm "${net}" >/dev/null 2>&1 || true
   fi
@@ -761,8 +2007,34 @@ do_test() {
   cid="$(podman create "${image_ref}")"
   podman cp "${cid}:/usr/share/containers/systemd/." "${tmp}/" 2>/dev/null \
     || true
+  # Rootless images carry their user Quadlets under /etc instead. A --root
+  # image has no such directory, hence the debug-only report.
+  mkdir -p "${tmp}/users"
+  podman cp "${cid}:/etc/containers/systemd/users/." "${tmp}/users/" \
+    2>/dev/null || dbg "no user Quadlets in ${image_ref}"
+  # Per-service env filtering helper, needed to replay the start-time
+  # EnvironmentFile= generation for the smoke test.
+  podman cp "${cid}:/usr/libexec/compose2bootc/filter-env" \
+    "${tmp}/filter-env" 2>/dev/null || true
+  [ ! -f "${tmp}/filter-env" ] || chmod +x "${tmp}/filter-env"
   podman rm -f "${cid}" >/dev/null 2>&1 || true
   : >"${tmp}/ids"
+  local -a _units
+  # Dependency order, as systemd would start them (After=<unit>.service).
+  mapfile -t _units < <(find "${tmp}" -name '*.container' | python3 -c '
+import os, re, sys
+files = {os.path.basename(f)[:-len(".container")]: f for f in sys.stdin.read().split()}
+done = []
+def visit(name, seen):
+    if name in done or name in seen or name not in files:
+        return
+    for dep in re.findall(r"^After=(.+)\.service$", open(files[name]).read(), re.M):
+        visit(dep, seen | {name})
+    done.append(name)
+for name in sorted(files):
+    visit(name, set())
+print("\n".join(files[n] for n in done))
+')
 
   # Dedicated subnet: the default 10.89.0.0/24 range collides with stale
   # aardvark bindings on this host; pin an unused private range instead.
@@ -790,9 +2062,10 @@ do_test() {
   local _prefix="${_subnet%.*}"
   local -A _svcip=()
   local _n=2 _sf _s0
-  for _sf in "${tmp}"/*.container; do
-    [ -e "${_sf}" ] || continue
-    _s0="$(sed -n 's/^ContainerName=//p' "${_sf}" | head -1)"
+  for _sf in "${_units[@]}"; do
+    _s0="$(sed -n 's/^NetworkAlias=//p' "${_sf}" | head -1)"
+    [ -n "${_s0}" ] \
+      || _s0="$(sed -n 's/^ContainerName=//p' "${_sf}" | head -1)"
     [ -n "${_s0}" ] || continue
     _svcip["${_s0}"]="${_prefix}.${_n}"; _n=$((_n + 1))
   done
@@ -800,10 +2073,11 @@ do_test() {
   trap "_test_cleanup '${tmp}' '${net}'" RETURN
 
   local fail=0 checked=0 f
-  for f in "${tmp}"/*.container; do
-    [ -e "${f}" ] || continue
-    local svc img hc
-    svc="$(sed -n 's/^ContainerName=//p' "${f}" | head -1)"
+  for f in "${_units[@]}"; do
+    local svc cname img hc
+    cname="$(sed -n 's/^ContainerName=//p' "${f}" | head -1)"
+    svc="$(sed -n 's/^NetworkAlias=//p' "${f}" | head -1)"
+    [ -n "${svc}" ] || svc="${cname}"
     img="$(sed -n 's/^Image=//p' "${f}" | head -1)"
     hc="$(sed -n 's/^HealthCmd=//p' "${f}" | head -1)"
     _envfs="$(sed -n 's/^EnvironmentFile=//p' "${f}")"
@@ -812,43 +2086,113 @@ do_test() {
     # evaluates them when the quadlet starts); the smoke run must replay them
     # or e.g. POSTGRES_USER never reaches initdb. ${VAR} placeholders belong
     # to the host env file (F1), so leave unresolved ones out.
-    local _envs="$(sed -n 's/^Environment=//p' "${f}")"
+    local _envs
+    _envs="$(sed -n 's/^Environment=//p' "${f}")"
     [ -n "${img}" ] || continue
     checked=$((checked + 1))
     info "  starting ${svc:-?} (${img})"
     local args=(
       # No --rm: a container that starts and dies would be reaped before
       # its logs could be read, leaving "unknown" as the only symptom.
-      run -d --name "${PROG}-test-${svc}-$$"
+      run -q -d --name "${PROG}-test-${svc}-$$"
       --network "${net}"
       # newer AppArmor releases mediate AF_UNIX and deny container-internal
       # sockets (postgres is hit first); the test host profile is not ours
       # to manage, so run the smoke containers unconfined.
       --security-opt apparmor=unconfined
     )
+    local -a _envfiles=()
     for _envf in ${_envfs}; do
-      # The unit names the GUEST path (GUEST_CONF_ROOT/<stack>.env). On a
-      # rebuild host the secret lives under CONF_ROOT, so map the guest prefix
-      # back to the host root before handing it to podman.
-      _hostf="${_envf}"
-      if [ ! -f "${_hostf}" ] && [ -n "${GUEST_CONF_ROOT}" ]; then
-        case "${_envf}" in
-          "${GUEST_CONF_ROOT}"/*)
-            _hostf="${CONF_ROOT}/${_envf#"${GUEST_CONF_ROOT}"/}" ;;
-        esac
+      _envf="${_envf/#"${GUEST_CONF_ROOT}"\//"${CONF_ROOT}"/}"
+      if [ -f "${_envf}" ]; then
+        _envfiles+=("${_envf}")
+        continue
       fi
-      [ -f "${_hostf}" ] && args+=(--env-file "${_hostf}")
+      # The runtime file is produced at container start from the stack-wide
+      # env file. Reproduce it here so the smoke test sees the same env.
+      local _pre _src _dst _keys
+      _pre="$(sed -n 's/^ExecStartPre=.*filter-env //p' "${f}" | head -1)"
+      if [ -n "${_pre}" ] && [ -x "${tmp}/filter-env" ]; then
+        read -r _src _dst _keys <<<"${_pre}"
+        _src="${_src/#"${GUEST_CONF_ROOT}"\//"${CONF_ROOT}"/}"
+        if [ -f "${_src}" ]; then
+          # shellcheck disable=SC2086  # one key per word
+          if "${tmp}/filter-env" "${_src}" "${tmp}/env-${svc}" ${_keys}; then
+            _envfiles+=("${tmp}/env-${svc}")
+          fi
+        else
+          dbg "  ${svc}: no ${_src}; skipping unresolved env in smoke test"
+        fi
+      fi
+    done
+    for _envf in "${_envfiles[@]}"; do
+      args+=(--env-file "${_envf}")
     done
     local _env
-    for _env in ${_envs}; do
+    # One Environment= line per variable; a value with spaces is quoted for
+    # systemd, so read whole lines and drop the surrounding quotes.
+    while IFS= read -r _env; do
+      [ -n "${_env}" ] || continue
+      case "${_env}" in
+        \"*\") _env="${_env#\"}"; _env="${_env%\"}" ;;
+      esac
+      # shellcheck disable=SC2016  # the literal ${ marks a host-only value
       case "${_env}" in
         *'${'*) ;;                        # value unresolved on the host: skip,
         *) args+=(-e "${_env}") ;;        # the env file (F1) supplies it
       esac
-    done
+    done <<<"${_envs}"
+    # Replay User= and Tmpfs=: without them a non-root service runs with the
+    # image defaults and its volumes are judged against the wrong owner.
+    local _user _tfs
+    _user="$(sed -n 's/^User=//p' "${f}" | head -1)"
+    [ -z "${_user}" ] || args+=(--user "${_user}")
+    while IFS= read -r _tfs; do
+      [ -z "${_tfs}" ] || args+=(--tmpfs "${_tfs}")
+    done <<<"$(sed -n 's/^Tmpfs=//p' "${f}")"
+    local _kv
+    while IFS= read -r _kv; do
+      case "${_kv}" in
+        DropCapability=*) args+=(--cap-drop "${_kv#*=}") ;;
+        AddCapability=*) args+=(--cap-add "${_kv#*=}") ;;
+        NoNewPrivileges=true) args+=(--security-opt no-new-privileges) ;;
+        ReadOnly=true) args+=(--read-only) ;;
+        ReadOnlyTmpfs=false) args+=(--read-only-tmpfs=false) ;;
+        RunInit=true) args+=(--init) ;;
+        DNS=*) args+=(--dns "${_kv#*=}") ;;
+        ShmSize=*) args+=(--shm-size "${_kv#*=}") ;;
+      esac
+    done <"${f}"
+    # A service sharing another one's network namespace joins it here too.
+    local _share _a
+    _share="$(sed -n 's/^Network=\(.*\)\.container$/\1/p' "${f}" | head -1)"
+    local -a _cmd=()
+    # Split like systemd does: quotes group words, "$$" is a literal "$".
+    local _word
+    while IFS= read -r -d '' _word; do
+      _cmd+=("${_word}")
+    done < <(sed -n 's/^Exec=//p' "${f}" | head -1 | python3 -c \
+      'import shlex,sys; sys.stdout.write("".join(a.replace("$$","$")+"\0" for a in shlex.split(sys.stdin.read())))')
+    hc="${hc//'$$'/'$'}"
     for _v in ${_vols}; do
       _h="${_v%%:*}"
-      case "${_h}" in "${FHS_VAR_PREFIX}"/*) [ -d "${_h}" ] || mkdir -p "${_h}" ;; esac
+      case "${_h}" in
+        "${FHS_VAR_PREFIX}"/*)
+          # Only a directory created here is given to the service user;
+          # existing data keeps its ownership.
+          if [ ! -d "${_h}" ]; then
+            mkdir -p "${_h}"
+            [ -z "${_user}" ] || chown "${_user}" "${_h}"
+          fi ;;
+        /run/user/*/podman/podman.sock)
+          # No user session exists at build time. Bind a socket nobody
+          # serves: the container can start, no engine is exposed to it.
+          if [ ! -S "${_h}" ]; then
+            python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${tmp}/podman.sock"
+            info "  ${svc}: engine socket absent at build time; its API is NOT tested"
+            _v="${tmp}/podman.sock:${_v#*:}"
+          fi ;;
+      esac
       args+=(-v "${_v}")
     done
     # Only alias the container when the unit names a service; an empty
@@ -859,7 +2203,8 @@ do_test() {
     for _ah in "${!_svcip[@]}"; do
       [ "${_ah}" = "${svc}" ] || args+=(--add-host "${_ah}:${_svcip[${_ah}]}")
     done
-    local _hsp="$(sed -n 's/^HealthStartPeriod=//p' "${f}" | head -1)"
+    local _hsp
+    _hsp="$(sed -n 's/^HealthStartPeriod=//p' "${f}" | head -1)"
     [ -n "${hc}" ] && args+=(
       --health-cmd "${hc}" --health-interval 5s
       --health-retries 6 --health-timeout 5s
@@ -868,9 +2213,33 @@ do_test() {
     local id
     # No --rm: a container that starts and immediately dies would be reaped
     # before its logs could be read, leaving "unknown" as the only symptom.
-    id="$(podman "${args[@]}" "${img}" 2>&1)" \
+    if [ -n "${_share}" ]; then
+      local -a _kept=()
+      local _skip=0
+      for _a in "${args[@]}"; do
+        if [ "${_skip}" = 1 ]; then _skip=0; continue; fi
+        case "${_a}" in
+          --network|--network-alias|--ip|--add-host|--dns) _skip=1 ;;
+          *) _kept+=("${_a}") ;;
+        esac
+      done
+      args=("${_kept[@]}" --network "container:${PROG}-test-${_share}-$$")
+    fi
+    id="$(podman "${args[@]}" "${img}" "${_cmd[@]}" 2>&1)" \
       || { log "  podman run error: ${id}"; id="" ; }
     [ -n "${id}" ] && echo "${id}" >>"${tmp}/ids"
+    if grep -qx 'Type=oneshot' "${f}"; then
+      local _rc=""
+      [ -z "${id}" ] || _rc="$(timeout 1800 podman wait "${id}")" || _rc="timeout"
+      if [ "${_rc}" = 0 ]; then
+        info "  ${svc}: one-shot completed"
+      else
+        warn "  ${svc}: one-shot failed (exit=${_rc:-not started})"
+        [ -z "${id}" ] || podman logs --tail 50 "${id}" >&2
+        fail=1
+      fi
+      continue
+    fi
     if [ -z "${hc}" ]; then
       info "  ${svc}: no healthcheck declared — start-only check"
       [ -n "${id}" ] || {
@@ -883,6 +2252,9 @@ do_test() {
     # booting real data) commonly run past a minute, so give three minutes.
     local state="" _gone=0
     for _ in $(seq 1 60); do
+      # Run the probe ourselves: Podman's own timers do not fire on every
+      # build host, which leaves a ready service "starting" forever.
+      podman healthcheck run "${id}" >/dev/null 2>&1 || dbg "  ${svc}: probe not passing yet"
       state="$(
         podman inspect --format '{{.State.Health.Status}}' \
           "${id}" 2>/dev/null || echo unknown
@@ -942,13 +2314,39 @@ do_install_timer() {
   stack="$(resolve_name "${compose}")"
   local abs
   abs="$(cd "$(dirname "${compose}")" && pwd)/$(basename "${compose}")"
+  # Resolve the mode first: an existing rootful stack must not be asked for a
+  # rootless account (that would flip its deployment on the next rebuild).
+  resolve_mode "${stack}"
+  # Ask now, so that the unattended weekly rebuild never has to.
+  local flags="--root"
+  if [ "${RUN_ROOT}" -eq 0 ]; then
+    resolve_account "${stack}"
+    save_account "${stack}"
+    flags="--user ${ACC_NAME} --uid ${ACC_UID}"
+  elif [ "${COMPAT}" -eq 1 ]; then
+    flags="--root --compat"
+  else
+    flags="--root --no-compat"
+  fi
+  save_mode "${stack}"
   mkdir -p "${CONF_ROOT}"
-  cat >"${CONF_ROOT}/${stack}.env" <<EOF
+  if [ -f "${CONF_ROOT}/${stack}.env" ]; then
+    # Never overwrite operator secrets on an upgrade. Add the managed flags
+    # only when absent, so an env file written before this version still
+    # rebuilds in the stack's resolved mode.
+    if ! grep -q '^C2B_FLAGS=' "${CONF_ROOT}/${stack}.env"; then
+      printf '\nC2B_FLAGS=%s\n' "${flags}" >>"${CONF_ROOT}/${stack}.env"
+    fi
+    info "keeping existing ${CONF_ROOT}/${stack}.env (not overwritten)"
+  else
+    cat >"${CONF_ROOT}/${stack}.env" <<EOF
 # compose2bootc rebuild configuration for the '${stack}' stack.
 COMPOSE=${abs}
 BASE=${BASE}
 REGISTRY=${REGISTRY:-localhost/${stack}:latest}
+C2B_FLAGS=${flags}
 EOF
+  fi
   # The packaged unit loads /etc/compose2bootc/%i.env and hardcodes that path.
   # When CONF_ROOT is elsewhere (persistent volume), a drop-in points systemd
   # at the real file and tells the rebuild process where to read the secrets.
@@ -991,31 +2389,96 @@ services:
   whoami:
     image: docker.io/traefik/whoami:latest
     command: --port 8080
-    ports: ["8080:8080"]
+    hostname: whoami-host
+    expose: ["8080", "9090"]
+    labels:
+      com.example.role: frontend
+      com.example.empty: ""
+    cpus: "1.5"
+    group_add: ["989", "990"]
+    runtime: crun
+    ports: ["8080:8080", "${SELFTEST_BIND:-127.0.0.1}:8081:8080"]
     environment:
       WHOAMI_NAME: daemoncores
-    depends_on: [redis]
+      WHOAMI_SECRET: ${WHOAMI_SECRET}
+    depends_on:
+      redis:
+        condition: service_healthy
+        restart: true
+    networks: [backend, control]
+    volumes:
+      - shared-data:/shared
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    pids_limit: 512
+    mem_limit: 2g
+    shm_size: 512m
+    user: 1000:1000
+    pull_policy: never
+    init: true
+    dns: [1.1.1.1, 8.8.8.8]
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 5s
   redis:
     image: docker.io/library/redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
     volumes:
       - redis-data:/data
       - redis-conf:/config
       - data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 3s
       retries: 5
     restart: unless-stopped
+  net-helper:
+    image: docker.io/library/alpine:latest
+    container_name: helper-custom
+    command: ["sleep", "infinity"]
+    volumes:
+      - shared-data:/shared
+  client:
+    image: docker.io/library/alpine:latest
+    network_mode: "service:net-helper"
+  ext-client:
+    image: docker.io/library/alpine:latest
+    command: ["sleep", "infinity"]
+    networks:
+      ext:
+        aliases: [extalias]
+        ipv4_address: 10.43.0.5
+networks:
+  backend:
+    internal: true
+    driver: bridge
+    name: whoami-backend
+    labels:
+      com.example.net: backend
+    ipam:
+      config:
+        - subnet: 10.42.0.0/24
+          gateway: 10.42.0.1
+          ip_range: 10.42.0.128/25
+  control:
+    driver: bridge
+  ext:
+    external: true
+    name: whoami-ext
 volumes:
   redis-data:
   redis-conf:
+  shared-data:
   data:
     x-shared:
       volume: qcowbind-test:ci-scratch.share
@@ -1025,7 +2488,12 @@ YML
   # shellcheck disable=SC2064
   trap "rm -rf '${ctx}' '${ex}'" RETURN
   info "selftest: transpiling embedded example"
-  render_context "${ex}" "whoami-stack" "${DEFAULT_BASE}" "${ctx}" >/dev/null
+  render_context "${ex}" "whoami-stack" "${DEFAULT_BASE}" "${ctx}" \
+    "app" "1500" "selftestrev" >/dev/null
+  local rctx="${ctx}/root-mode"
+  mkdir -p "${rctx}"
+  render_context "${ex}" "whoami-stack" "${DEFAULT_BASE}" "${rctx}" \
+    "" "" >/dev/null
   local ok=1
 
   #######################################
@@ -1051,23 +2519,139 @@ YML
   check "${ctx}/Containerfile" "bootc container lint" "bootc lint stage"
   check "${ctx}/Containerfile" "rm -rf /usr/lib/modules" \
     "container rootfs hygiene (dangling kernel/symlink tree pruned)"
-  check "${ctx}/systemd/whoami.container" \
-    "additionalimagestore=/usr/lib/bootc/storage" "additional image store"
+  local udir="${ctx}/systemd/users/1500"
+  check "${ctx}/Containerfile" "systemd/users/1500/whoami.container" \
+    "rootless user Quadlet bound as a bootc image"
+  if grep -q "additionalimagestore" "${udir}/whoami.container"; then
+    warn "  UNEXPECTED: a rootless unit carries the root image store"
+    ok=0
+  fi
+  check "${ctx}/tmpfiles/whoami-stack.conf" "0755 app app" \
+    "stack data owned by the service account"
+  check "${ctx}/tmpfiles/whoami-stack.conf" "linger/app" \
+    "lingering enabled for the service account"
   check "${ctx}/Containerfile" "bound-images.d" "bound images symlinks"
-  check "${ctx}/systemd/whoami.container" \
+  # Quadlet location: the rootless generator only reads users/<uid> under /etc;
+  # under /usr/share the ROOT generator loads those units as system services.
+  local etc_q="/etc/containers/systemd" usr_q="/usr/share/containers/systemd"
+  check "${ctx}/Containerfile" "^COPY ./systemd/ ${etc_q}/\$" \
+    "rootless Quadlets installed where the user generator reads them"
+  check "${ctx}/Containerfile" \
+    "ln -s ${etc_q}/users/1500/whoami.container " \
+    "rootless bound image links to the user Quadlet"
+  if grep -q "${usr_q}" "${ctx}/Containerfile"; then
+    warn "  UNEXPECTED: rootless image uses ${usr_q} (root generator reads it)"
+    ok=0
+  fi
+  check "${rctx}/Containerfile" "^COPY ./systemd/ ${usr_q}/\$" \
+    "--root Quadlets stay under /usr/share"
+  check "${rctx}/Containerfile" "ln -s ${usr_q}/whoami.container " \
+    "--root bound image links stay under /usr/share"
+  check "${ctx}/Containerfile" "uidmap sudo" "sudo package in the image"
+  check "${ctx}/Containerfile" "usermod --append --groups sudo app" \
+    "service account added to sudo"
+  check "${ctx}/Containerfile" "chpasswd --encrypted < /run/secrets/c2b-chpasswd" \
+    "password hash applied from a build secret"
+  check "${rctx}/systemd/whoami.container" "additionalimagestore" \
+    "--root keeps system Quadlets"
+  if grep -qE 'useradd|sudo|chpasswd' "${rctx}/Containerfile"; then
+    warn "  UNEXPECTED: --root image creates an account"
+    ok=0
+  fi
+  # Saved account without a terminal: the weekly timer situation.
+  local got fake="\$6\$selftest\$nothash"
+  printf 'saved:1600:abc:%s\n' "${fake}" >"${ctx}/known.account"
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ex}" --name known --workdir "${ctx}/known" 2>&1 </dev/null
+  )"; then
+    check "${ctx}/known/Containerfile" "--uid 1600 --user-group saved" \
+      "saved account reused without prompt"
+  else
+    warn "  FAILED: saved account rebuild without terminal: ${got}"
+    ok=0
+  fi
+  if grep -rqF "${fake}" "${ctx}/known"; then
+    warn "  UNEXPECTED: password hash written in the build context"
+    ok=0
+  fi
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ex}" --name unknown --workdir "${ctx}/unknown" 2>&1 </dev/null
+  )" || [[ "${got}" != *"no saved account"* ]]; then
+    warn "  UNEXPECTED: missing account did not fail clearly: ${got}"
+    ok=0
+  fi
+  # A stack name is a path component: it must not escape the conf directory.
+  mkdir -p "${ctx}/guard/conf"
+  printf 'saved:1600:abc:%s\n' "${fake}" >"${ctx}/guard/escape.account"
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}/guard/conf" "${BASH}" "${BASH_SOURCE[0]}" \
+      generate "${ex}" --name ../escape --workdir "${ctx}/guard/out" \
+      2>&1 </dev/null
+  )" || [[ "${got}" != *"invalid stack name"* ]]; then
+    warn "  UNEXPECTED: path-like stack name accepted: ${got}"
+    ok=0
+  fi
+  # A run that fails on the compose file must leave the saved account alone.
+  printf 'services: [\n' >"${ctx}/broken.yml"
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ctx}/broken.yml" --name known --uid 1601 \
+      --workdir "${ctx}/broken" 2>&1 </dev/null
+  )" || ! grep -q '^saved:1600:' "${ctx}/known.account"; then
+    warn "  UNEXPECTED: failed generate changed the saved account"
+    ok=0
+  fi
+  # A build interrupted by a signal must not leave the secret file behind.
+  mkdir -p "${ctx}/fakebin"
+  cat >"${ctx}/fakebin/podman" <<'SH'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    id=c2b-chpasswd,src=*) printf '%s' "${a#*src=}" >"$C2B_SECRET_LOG" ;;
+  esac
+done
+kill -TERM "$PPID"
+SH
+  chmod +x "${ctx}/fakebin/podman"
+  got="$(
+    PATH="${ctx}/fakebin:${PATH}" C2B_SECRET_LOG="${ctx}/secret.path" \
+      COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" \
+      build "${ctx}/known" --name known 2>&1 </dev/null
+  )" && {
+    warn "  UNEXPECTED: interrupted build reported success"
+    ok=0
+  }
+  local leaked=""
+  [ ! -s "${ctx}/secret.path" ] || leaked="$(cat "${ctx}/secret.path")"
+  if [ -z "${leaked}" ]; then
+    warn "  MISSING: interrupted-build check never reached the builder: ${got}"
+    ok=0
+  elif [ -e "${leaked}" ]; then
+    warn "  UNEXPECTED: secret file left after an interrupted build"
+    rm -f "${leaked}"
+    ok=0
+  fi
+  check "${udir}/whoami.container" \
     "ContainerName=whoami" "service-name DNS preserved"
-  check "${ctx}/systemd/whoami.container" \
+  check "${udir}/whoami.container" \
     "After=redis.service" "depends_on -> After="
-  check "${ctx}/systemd/whoami.container" \
+  check "${udir}/whoami.container" \
     "HealthCmd=" "compose healthcheck -> HealthCmd"
-  check "${ctx}/systemd/whoami.container" \
+  check "${udir}/redis.container" \
+    "Notify=healthy" "service_healthy target -> Notify=healthy"
+  check "${udir}/whoami.container" \
     "PublishPort=8080:8080" "ports -> PublishPort"
-  check "${ctx}/systemd/redis.container" \
+  check "${udir}/whoami.container" \
+    "PublishPort=127.0.0.1:8081:8080" \
+    "publish port default (VAR:-default) drops the operator"
+  check "${udir}/redis.container" \
     "Volume=/var/lib/${PROG}/whoami-stack/redis/" "volume host data under /var"
   check "${ctx}/RELOCATIONS.txt" "/config" "non-FHS /config detected"
   check "${ctx}/tmpfiles/whoami-stack.conf" \
     "d /var/lib/${PROG}/whoami-stack" "tmpfiles /var dir"
-  check "${ctx}/systemd/redis.container" \
+  check "${udir}/redis.container" \
     "Volume=/mnt/qcowbind/ci-scratch:/data" "shared volume binds from the qcowbind mounttree"
   check "${ctx}/SHARED-VOLUMES.txt" \
     "qcowbind-bind add <vmid> qcowbind-test:ci-scratch.share /data" "shared bind sidecar command"
@@ -1083,6 +2667,321 @@ YML
     ok=0
   else
     dbg "  OK: shared volume not relocated under /var"
+  fi
+  # --- compose keys added for the nod / stack-isolation work ---------------
+  check "${udir}/whoami.container" "DropCapability=ALL" \
+    "cap_drop -> DropCapability"
+  check "${udir}/whoami.container" "AddCapability=NET_ADMIN" \
+    "cap_add -> AddCapability"
+  check "${udir}/whoami.container" "NoNewPrivileges=true" \
+    "security_opt no-new-privileges -> NoNewPrivileges"
+  check "${udir}/whoami.container" "ReadOnly=true" \
+    "read_only -> ReadOnly"
+  check "${udir}/whoami.container" "ReadOnlyTmpfs=false" \
+    "read_only keeps compose tmpfs semantics"
+  check "${udir}/whoami.container" "Tmpfs=/tmp:size=64m" \
+    "tmpfs -> Tmpfs"
+  check "${udir}/whoami.container" "PidsLimit=512" \
+    "pids_limit -> PidsLimit"
+  check "${udir}/whoami.container" "PodmanArgs=--memory=2g" \
+    "mem_limit -> PodmanArgs --memory"
+  check "${udir}/whoami.container" "ShmSize=512m" \
+    "shm_size -> ShmSize"
+  check "${udir}/whoami.container" "User=1000:1000" \
+    "user -> User"
+  check "${udir}/whoami.container" "Pull=never" \
+    "pull_policy -> Pull"
+  check "${udir}/whoami.container" "RunInit=true" \
+    "init -> RunInit"
+  check "${udir}/whoami.container" "DNS=1.1.1.1" \
+    "dns -> DNS"
+  check "${udir}/whoami.container" "DNS=8.8.8.8" \
+    "multiple dns entries"
+  check "${udir}/whoami.container" \
+    "HealthCmd=sh -c 'wget -qO- http://127.0.0.1:8080/health || exit 1'" \
+    "healthcheck CMD list keeps argument quoting"
+  # Top-level networks: one Quadlet unit each, several per service.
+  check "${udir}/whoami.container" "Network=whoami-stack-backend.network" \
+    "multiple networks per service: backend"
+  check "${udir}/whoami.container" "Network=whoami-stack-control.network" \
+    "multiple networks per service: control"
+  check "${udir}/whoami-stack-backend.network" "Internal=true" \
+    "network internal: true -> Internal"
+  if grep -q "Internal=true" "${udir}/whoami-stack-control.network"; then
+    warn "  UNEXPECTED: a non-internal network got Internal=true"
+    ok=0
+  fi
+  check "${udir}/client.container" "Network=net-helper.container" \
+    "network_mode service: -> container network namespace"
+  # --- service keys added for the nod stack -------------------------------
+  check "${udir}/whoami.container" "HostName=whoami-host" \
+    "hostname -> HostName"
+  check "${udir}/whoami.container" "Label=com.example.role=frontend" \
+    "labels -> Label"
+  check "${udir}/whoami.container" "Label=com.example.empty=" \
+    "empty label value preserved"
+  check "${udir}/whoami.container" "--cpus=1.5" "cpus -> PodmanArgs --cpus"
+  check "${udir}/whoami.container" "--runtime=crun" \
+    "runtime -> PodmanArgs --runtime"
+  check "${udir}/whoami.container" "--expose=8080" \
+    "expose -> PodmanArgs --expose (first)"
+  check "${udir}/whoami.container" "--expose=9090" \
+    "expose -> PodmanArgs --expose (second)"
+  check "${udir}/whoami.container" "GroupAdd=989" "group_add -> GroupAdd"
+  check "${udir}/whoami.container" "GroupAdd=990" \
+    "multiple group_add entries"
+  check "${udir}/net-helper.container" "ContainerName=helper-custom" \
+    "container_name -> ContainerName"
+  check "${udir}/net-helper.container" "NetworkAlias=net-helper" \
+    "service DNS name preserved as NetworkAlias"
+  # --- per-service env filtering ------------------------------------------
+  check "${udir}/whoami.container" \
+    "EnvironmentFile=/run/user/1500/whoami-stack-whoami/env" \
+    "unresolved env -> per-service EnvironmentFile"
+  check "${udir}/whoami.container" \
+    "ExecStartPre=/usr/libexec/compose2bootc/filter-env /etc/compose2bootc/whoami-stack.env /run/user/1500/whoami-stack-whoami/env WHOAMI_SECRET" \
+    "unresolved env -> filter-env ExecStartPre"
+  check "${udir}/whoami.container" "RuntimeDirectory=whoami-stack-whoami" \
+    "per-service runtime directory"
+  check "${udir}/redis.container" \
+    "EnvironmentFile=/run/user/1500/whoami-stack-redis/env" \
+    "second service gets its own filtered env file"
+  printf 'WHOAMI_SECRET=one
+REDIS_PASSWORD=two
+POSTGRES_PASSWORD=three
+UNRELATED=four
+' \
+    >"${ctx}/stack.env"
+  "${ctx}/filter-env" "${ctx}/stack.env" "${ctx}/env-whoami" WHOAMI_SECRET
+  "${ctx}/filter-env" "${ctx}/stack.env" "${ctx}/env-redis" REDIS_PASSWORD
+  check "${ctx}/env-whoami" '^WHOAMI_SECRET=one$' \
+    "filter-env keeps the referenced key"
+  check "${ctx}/env-redis" '^REDIS_PASSWORD=two$' \
+    "filter-env keeps the second service key"
+  if grep -qE 'REDIS_PASSWORD|POSTGRES_PASSWORD|UNRELATED' "${ctx}/env-whoami"; then
+    warn "  UNEXPECTED: whoami can read another service's secret"
+    ok=0
+  fi
+  if grep -qE 'WHOAMI_SECRET|POSTGRES_PASSWORD|UNRELATED' "${ctx}/env-redis"; then
+    warn "  UNEXPECTED: redis can read another service's secret"
+    ok=0
+  fi
+  # --- network unit details ------------------------------------------------
+  check "${udir}/whoami-stack-backend.network" "NetworkName=whoami-backend" \
+    "network name -> NetworkName"
+  check "${udir}/whoami-stack-backend.network" "Driver=bridge" \
+    "network driver -> Driver"
+  check "${udir}/whoami-stack-backend.network" "Subnet=10.42.0.0/24" \
+    "ipam subnet -> Subnet"
+  check "${udir}/whoami-stack-backend.network" "Gateway=10.42.0.1" \
+    "ipam gateway -> Gateway"
+  check "${udir}/whoami-stack-backend.network" "IPRange=10.42.0.128/25" \
+    "ipam ip_range -> IPRange"
+  check "${udir}/whoami-stack-backend.network" "Label=com.example.net=backend" \
+    "network labels -> Label"
+  check "${udir}/whoami-stack-control.network" "Driver=bridge" \
+    "second network driver -> Driver"
+  check "${udir}/ext-client.container" \
+    "Network=whoami-ext:alias=extalias,ip=10.43.0.5" \
+    "networks mapping -> per-network alias and static IPv4"
+  if [ -e "${udir}/whoami-stack-ext.network" ]; then
+    warn "  UNEXPECTED: an external network got a Quadlet unit"
+    ok=0
+  fi
+  # Named volume shared by two services: one host directory, not one per service.
+  check "${udir}/whoami.container" \
+    "Volume=/var/lib/compose2bootc/whoami-stack/shared-data:/shared" \
+    "shared named volume: stack-level host path"
+  check "${udir}/net-helper.container" \
+    "Volume=/var/lib/compose2bootc/whoami-stack/shared-data:/shared" \
+    "shared named volume: same host path in the second service"
+  # Docker socket -> Podman API socket, rootless and rootful.
+  check "${udir}/redis.container" \
+    "Volume=/run/user/1500/podman/podman.sock:/var/run/docker.sock" \
+    "docker.sock -> rootless podman api socket"
+  check "${udir}/redis.container" "Requires=podman.socket" \
+    "podman.socket dependency"
+  check "${rctx}/systemd/redis.container" \
+    "Volume=/run/podman/podman.sock:/var/run/docker.sock" \
+    "docker.sock -> rootful podman api socket"
+  check "${ctx}/DOCKER-SOCKETS.txt" "podman.sock" \
+    "docker socket sidecar report"
+  check "${ctx}/Containerfile" "systemctl --global enable podman.socket" \
+    "rootless image enables podman.socket"
+  check "${rctx}/Containerfile" "systemctl enable podman.socket" \
+    "rootful image enables podman.socket"
+  # userns_mode maps a container uid onto the service account (rootless only).
+  cat >"${ctx}/userns.yml" <<'YML'
+services:
+  app:
+    image: docker.io/library/nginx:alpine
+    user: "1000:1000"
+    userns_mode: "keep-id:uid=1000,gid=1000"
+YML
+  render_context "${ctx}/userns.yml" "userns-stack" "${DEFAULT_BASE}" \
+    "${ctx}/userns" "app" "1500" "selftestrev" &>/dev/null
+  check "${ctx}/userns/systemd/users/1500/app.container" \
+    "UserNS=keep-id:uid=1000,gid=1000" \
+    "userns_mode keep-id -> UserNS"
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ctx}/userns.yml" --name usernsroot --root \
+      --workdir "${ctx}/usernsroot" 2>&1 </dev/null
+  )"; then
+    warn "  UNEXPECTED: userns_mode accepted in --root mode"
+    ok=0
+  elif [[ "${got}" != *"requires the rootless service account"* ]]; then
+    warn "  UNEXPECTED: userns_mode --root error unclear: ${got}"
+    ok=0
+  fi
+  # Unknown keys must stop the transpile instead of being silently dropped.
+  cat >"${ctx}/unknown-key.yml" <<'YML'
+services:
+  app:
+    image: docker.io/library/alpine:latest
+    bogus_key: true
+    bogus_other: true
+YML
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ctx}/unknown-key.yml" --name unknownkey --root \
+      --workdir "${ctx}/unknownkey" 2>&1 </dev/null
+  )"; then
+    warn "  UNEXPECTED: unsupported service key accepted"
+    ok=0
+  elif [[ "${got}" != *"unsupported service key"* ]]; then
+    warn "  UNEXPECTED: unsupported service key error unclear: ${got}"
+    ok=0
+  elif [[ "${got}" != *"bogus_other"* ]]; then
+    warn "  UNEXPECTED: only the first unsupported key was reported: ${got}"
+    ok=0
+  fi
+  cat >"${ctx}/envfile.yml" <<'YML'
+services:
+  app:
+    image: docker.io/library/alpine:latest
+    env_file: .env
+YML
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ctx}/envfile.yml" --name envfile --root \
+      --workdir "${ctx}/envfile" 2>&1 </dev/null
+  )"; then
+    warn "  UNEXPECTED: env_file accepted (per-service env filtering bypassed)"
+    ok=0
+  elif [[ "${got}" != *"env_file"* ]]; then
+    warn "  UNEXPECTED: env_file refusal unclear: ${got}"
+    ok=0
+  fi
+  cat >"${ctx}/unknown-net.yml" <<'YML'
+networks:
+  n:
+    bogus: true
+services:
+  app:
+    image: docker.io/library/alpine:latest
+    networks: [n]
+YML
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ctx}/unknown-net.yml" --name unknownnet --root \
+      --workdir "${ctx}/unknownnet" 2>&1 </dev/null
+  )"; then
+    warn "  UNEXPECTED: unsupported network option accepted"
+    ok=0
+  elif [[ "${got}" != *"unsupported option"* ]]; then
+    warn "  UNEXPECTED: unsupported network error unclear: ${got}"
+    ok=0
+  fi
+  cat >"${ctx}/unknown-security.yml" <<'YML'
+services:
+  app:
+    image: docker.io/library/alpine:latest
+    security_opt: ["label=disable"]
+YML
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${ctx}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ctx}/unknown-security.yml" --name unknownsec --root \
+      --workdir "${ctx}/unknownsec" 2>&1 </dev/null
+  )"; then
+    warn "  UNEXPECTED: unsupported security_opt accepted"
+    ok=0
+  elif [[ "${got}" != *"unsupported security_opt"* ]]; then
+    warn "  UNEXPECTED: unsupported security_opt error unclear: ${got}"
+    ok=0
+  fi
+  # --- deployment mode detection ------------------------------------------
+  local mstate="${ctx}/modestate" mconf="${ctx}/modeconf"
+  mkdir -p "${mstate}/legacy/context" "${mconf}"
+  cp "${ex}" "${mstate}/legacy/docker-compose.yml"
+  # A real prior build leaves a generated context; a lone compose file does not.
+  : >"${mstate}/legacy/context/Containerfile"
+  if got="$(
+    COMPOSE2BOOTC_STATE_ROOT="${mstate}" COMPOSE2BOOTC_CONF_ROOT="${mconf}" \
+      "${BASH}" "${BASH_SOURCE[0]}" generate "${ex}" --name legacy \
+      --workdir "${ctx}/legacy-out" 2>&1 </dev/null
+  )"; then
+    check "${ctx}/legacy-out/Containerfile" \
+      "^COPY ./systemd/ /usr/share/containers/systemd/$" \
+      "existing rootful stack keeps the system Quadlet layout"
+    check "${mconf}/legacy.mode" '^root$' \
+      "existing rootful stack saves mode=root"
+    check "${ctx}/legacy-out/systemd/legacy.network" '^NetworkName=legacy$' \
+      "existing rootful stack keeps the single historical network"
+    check "${ctx}/legacy-out/systemd/whoami.container" \
+      "Network=legacy.network" "compat keeps the historical network reference"
+    check "${ctx}/legacy-out/systemd/net-helper.container" \
+      "ContainerName=net-helper" "compat keeps ContainerName=<service>"
+    if grep -q '^NetworkAlias=' "${ctx}/legacy-out/systemd/net-helper.container"; then
+      warn "  UNEXPECTED: compat added a NetworkAlias"
+      ok=0
+    fi
+    check "${ctx}/legacy-out/systemd/whoami.container" \
+      "EnvironmentFile=/etc/compose2bootc/legacy.env" \
+      "compat keeps the historical single stack-wide env file"
+    if [ -e "${ctx}/legacy-out/filter-env" ] \
+       || grep -q 'compose2bootc/filter-env' "${ctx}/legacy-out/Containerfile"; then
+      warn "  UNEXPECTED: compat emitted the filtering helper"
+      ok=0
+    fi
+    check "${ctx}/legacy-out/tmpfiles/legacy.conf" \
+      "d /var/lib/${PROG}/legacy 0755 root root" \
+      "compat keeps root-owned data paths"
+    if [ -e "${ctx}/legacy-out/systemd/legacy-backend.network" ]; then
+      warn "  UNEXPECTED: compat created per-network units"
+      ok=0
+    fi
+  else
+    warn "  FAILED: existing rootful stack was not detected as rootful: ${got}"
+    ok=0
+  fi
+  printf 'saved:1600:abc:%s
+' "${fake}" >"${mconf}/fresh.account"
+  if got="$(
+    COMPOSE2BOOTC_STATE_ROOT="${mstate}" COMPOSE2BOOTC_CONF_ROOT="${mconf}" \
+      "${BASH}" "${BASH_SOURCE[0]}" generate "${ex}" --name fresh \
+      --workdir "${ctx}/fresh-out" 2>&1 </dev/null
+  )"; then
+    check "${ctx}/fresh-out/systemd/users/1600/whoami.container" \
+      "ContainerName=whoami" "new stack defaults to rootless"
+    check "${mconf}/fresh.mode" '^rootless$' \
+      "new stack saves mode=rootless"
+    check "${ctx}/fresh-out/systemd/users/1600/fresh-backend.network" \
+      "NetworkName=whoami-backend" "new stack writes declared network units"
+  else
+    warn "  FAILED: new stack did not default to rootless: ${got}"
+    ok=0
+  fi
+  if got="$(
+    COMPOSE2BOOTC_CONF_ROOT="${mconf}" "${BASH}" "${BASH_SOURCE[0]}" generate \
+      "${ex}" --name badcompat --rootless --compat \
+      --workdir "${ctx}/badcompat" 2>&1 </dev/null
+  )"; then
+    warn "  UNEXPECTED: --compat accepted with --rootless"
+    ok=0
+  elif [[ "${got}" != *"--compat requires rootful"* ]]; then
+    warn "  UNEXPECTED: --compat/--rootless error unclear: ${got}"
+    ok=0
   fi
   if [ "${ok}" -eq 1 ]; then
     info "selftest PASSED"
@@ -1100,7 +2999,7 @@ POSITIONAL=()
 # Parse command-line flags into the runtime option globals.
 # Globals:
 #   NAME, BASE, REGISTRY, WORKDIR, PROMOTE, DRY_RUN, KEEP, VERBOSE,
-#   POSITIONAL (all set)
+#   RUN_ROOT, RUN_ROOT_EXPLICIT, COMPAT, COMPAT_EXPLICIT, POSITIONAL (all set)
 # Arguments:
 #   $@ - the flags and positional arguments
 # Returns:
@@ -1124,6 +3023,34 @@ parse_flags() {
       --workdir)
         WORKDIR="$2"
         shift 2
+        ;;
+      --user)
+        RUN_AS="$2"
+        shift 2
+        ;;
+      --uid)
+        RUN_UID="$2"
+        shift 2
+        ;;
+      --root)
+        RUN_ROOT=1
+        RUN_ROOT_EXPLICIT=1
+        shift
+        ;;
+      --rootless)
+        RUN_ROOT=0
+        RUN_ROOT_EXPLICIT=2
+        shift
+        ;;
+      --compat)
+        COMPAT=1
+        COMPAT_EXPLICIT=1
+        shift
+        ;;
+      --no-compat)
+        COMPAT=0
+        COMPAT_EXPLICIT=1
+        shift
         ;;
       --promote)
         PROMOTE=1

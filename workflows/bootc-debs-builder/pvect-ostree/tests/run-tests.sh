@@ -377,7 +377,7 @@ services:
       SECRET: ${SECRET}
 EOF
 COMPOSE2BOOTC_CONF_FILE="$TMP/cb.conf" COMPOSE2BOOTC_GUEST_CONF_ROOT=/run/compose2bootc \
-  "$CBROOT" generate "$TMP/guest-compose.yml" --name guestenv --workdir "$TMP/gen" >/dev/null 2>&1 \
+  "$CBROOT" generate "$TMP/guest-compose.yml" --name guestenv --root --workdir "$TMP/gen" >/dev/null 2>&1 \
   || bad "compose2bootc generate failed with a custom guest env root"
 if grep -q "^EnvironmentFile=/run/compose2bootc/guestenv.env$" "$TMP/gen/systemd/app.container" 2>/dev/null; then
   ok "the generated unit uses the configured guest env root"
