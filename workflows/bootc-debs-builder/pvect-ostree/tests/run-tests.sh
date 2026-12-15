@@ -231,9 +231,6 @@ fi
 # Earlier sections replace several functions with no-op stubs. Re-source the
 # script to restore the shipped implementations; the direct-execution guard
 # keeps main from running when it is sourced.
-# Earlier sections replace several functions with no-op stubs. Re-source the
-# script to restore the shipped implementations; the direct-execution guard
-# keeps main from running when it is sourced.
 # shellcheck source=../usr/sbin/pvect-ostree
 . "$SCRIPT" >/dev/null 2>&1
 need_root() { :; }
@@ -539,6 +536,41 @@ echo "sha256:abc" >"$IDD/.pvect-image-id"
 if image_deployed localhost/x:latest "$IDD"; then ok "the same image id skips the redeploy"; else bad "same id not detected"; fi
 echo "sha256:old" >"$IDD/.pvect-image-id"
 if image_deployed localhost/x:latest "$IDD"; then bad "a changed image was skipped"; else ok "a changed image id redeploys"; fi
+info "== a container that never stops aborts the update =="
+# Only the stop wait is real here: the registry and the deployment steps are
+# stubbed, and sleep is a no-op stub so the 30 × 2 s bound costs nothing.
+# cmd_update itself was replaced by a recorder earlier: re-source to get the
+# shipped one back (the direct-execution guard keeps main from running).
+# shellcheck source=../usr/sbin/pvect-ostree
+. "$SCRIPT" >/dev/null 2>&1
+need_root() { :; }
+need_tools() { :; }
+reg_load() { IMGREF=localhost/x:latest; COMPOSE=; }
+reg_write() { :; }
+cmd_deploy() { echo deployed >>"${TMP:?}/dep.log"; }
+umount_rootfs() { :; }
+mount_rootfs() { :; }
+ct_lock() { :; }
+cat >"$STUBBIN/pct" <<'PCTSTUB'
+#!/bin/bash
+# A container that never reports stopped.
+[[ $1 == status ]] && echo "status: running"
+exit 0
+PCTSTUB
+cat >"$STUBBIN/sleep" <<'SLEEPSTUB'
+#!/bin/bash
+exit 0
+SLEEPSTUB
+chmod +x "$STUBBIN/pct" "$STUBBIN/sleep"
+rm -f "${TMP:?}/dep.log"
+out=$(cmd_update 9994 2>&1)
+if [[ $out == *"did not stop: *"* || $out == *"did not stop"* ]]; then
+  if [[ -e ${TMP:?}/dep.log ]]; then bad "a CT that never stopped was deployed anyway"
+  else ok "the update aborts before deploying and names the cause"; fi
+else
+  bad "wrong abort: $out"
+fi
+
 if (( fail )); then
   info "pvect-ostree tests FAILED"
   exit 1

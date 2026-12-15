@@ -1993,7 +1993,20 @@ cmd_update() {
   ct_lock "$vmid"
   local running=0
   [[ "$(pct status "$vmid" 2>/dev/null)" == *running* ]] && running=1
-  [[ $running -eq 1 ]] && pct shutdown "$vmid" --timeout 60 2>/dev/null
+  if [[ $running -eq 1 ]]; then
+    # Deploying into a subvol the guest still mounts would corrupt it, and the
+    # shutdown is asynchronous: wait for the container to report stopped before
+    # touching the tree, and refuse to go on if it never does.
+    pct shutdown "$vmid" --timeout 60 2>/dev/null || true
+    local waited=0
+    while [[ $waited -lt 30 ]] && [[ "$(pct status "$vmid" 2>/dev/null)" != *stopped* ]]; do
+      sleep 2
+      waited=$((waited + 1))
+    done
+    if [[ "$(pct status "$vmid" 2>/dev/null)" != *stopped* ]]; then
+      die "CT $vmid did not stop; update aborted, the CT keeps running untouched"
+    fi
+  fi
 
   # The composefs view is read-only and shadows the per-CT sysroot: drop it
   # before deploying, or the deploy cannot write into the subvol.
@@ -2008,7 +2021,11 @@ cmd_update() {
     [[ $running -eq 1 ]] && pct start "$vmid" 2>/dev/null
     die "CT $vmid: update failed; it runs on its previous deployment"
   fi
-  [[ $running -eq 1 ]] && pct start "$vmid"
+  if [[ $running -eq 1 ]]; then
+    pct start "$vmid" 2>/dev/null || true
+    [[ "$(pct status "$vmid" 2>/dev/null)" == *running* ]] \
+      || die "CT $vmid updated to $imgref but did not restart; start it on the new deployment"
+  fi
   info "CT $vmid updated to $imgref (previous deployment kept for rollback)"
 }
 
