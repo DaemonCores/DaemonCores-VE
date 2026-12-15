@@ -1630,6 +1630,22 @@ ct_mountpoints() {
   sed -n 's/^mp[0-9]*:.*[,[:space:]]mp=\(\/[^,]*\).*/\1/p' "$LXC_CONF_DIR/$vmid.conf"
 }
 
+#######################################
+# Serialize the operations on one CT: two concurrent deploys of the same CT
+# corrupt its /etc view (a leftover .pvect-new directory) and leave it stopped.
+# Holds a per-CT flock on fd 9 for the rest of the command.
+# Arguments:
+#   $1 - vmid
+#######################################
+ct_lock() {
+  local vmid=$1
+  # LOCK_DIR is the run-time lock directory; the tests point it at a scratch dir.
+  exec 9>"${LOCK_DIR:-/run/lock}/pvect-ostree-$vmid.lock" \
+    || die "CT $vmid: cannot open the lock file"
+  flock -w 900 9 \
+    || die "CT $vmid: another $PROG operation is still running on this CT"
+}
+
 reshape_tree() {
   local tree=$1 mp
   if [[ -d $tree/etc && ! -e $tree/usr/etc ]]; then
@@ -1974,6 +1990,7 @@ cmd_update() {
   need_root
   need_tools
 
+  ct_lock "$vmid"
   local running=0
   [[ "$(pct status "$vmid" 2>/dev/null)" == *running* ]] && running=1
   [[ $running -eq 1 ]] && pct shutdown "$vmid" --timeout 60 2>/dev/null
@@ -1981,10 +1998,16 @@ cmd_update() {
   # The composefs view is read-only and shadows the per-CT sysroot: drop it
   # before deploying, or the deploy cannot write into the subvol.
   umount_rootfs "$vmid"
-  PVECT_MOUNTPOINTS=$(ct_mountpoints "$vmid") cmd_deploy "$imgref" "$STATEROOT" "$(ct_sysroot "$vmid")"
-  reg_write "$vmid" "$STATEROOT" "$imgref" "$compose_saved"
-  umount_rootfs "$vmid"
-  mount_rootfs "$vmid"
+  # A failure past the shutdown must not leave the CT down: restart it on the
+  # deployment it already had, then report.
+  if ! { PVECT_MOUNTPOINTS=$(ct_mountpoints "$vmid") cmd_deploy "$imgref" "$STATEROOT" "$(ct_sysroot "$vmid")" \
+      && reg_write "$vmid" "$STATEROOT" "$imgref" "$compose_saved" \
+      && umount_rootfs "$vmid" && mount_rootfs "$vmid"; }; then
+    umount_rootfs "$vmid"
+    mount_rootfs "$vmid" || true
+    [[ $running -eq 1 ]] && pct start "$vmid" 2>/dev/null
+    die "CT $vmid: update failed; it runs on its previous deployment"
+  fi
   [[ $running -eq 1 ]] && pct start "$vmid"
   info "CT $vmid updated to $imgref (previous deployment kept for rollback)"
 }
@@ -2014,6 +2037,7 @@ cmd_rollback() {
   prev=$(deploy_path_prev "$STATEROOT" "$sysroot")
   [[ -n $prev ]] || die "no previous deployment to roll back to for CT $vmid"
 
+  ct_lock "$vmid"
   local running=0
   [[ "$(pct status "$vmid" 2>/dev/null)" == *running* ]] && running=1
   [[ $running -eq 1 ]] && pct shutdown "$vmid" --timeout 60 2>/dev/null
@@ -2038,6 +2062,7 @@ cmd_rollback() {
 #######################################
 cmd_mount() {
   local vmid=${1:?usage: $PROG mount <vmid>}
+  ct_lock "$vmid"
   need_root
   need_tools
   # A CT created from a published seed template is not registered yet; adopt
@@ -2065,6 +2090,7 @@ cmd_mount() {
 #######################################
 cmd_umount() {
   local vmid=${1:?usage: $PROG umount <vmid>}
+  ct_lock "$vmid"
   need_root
   umount_rootfs "$vmid"
   info "rootfs unmounted for CT $vmid"
@@ -2600,6 +2626,7 @@ cmd_refresh() {
 #######################################
 cmd_rehome() {
   local vmid=${1:?usage: $PROG rehome <vmid>}
+  ct_lock "$vmid"
   need_root
   need_tools
   [[ -n ${SYSROOT:-} ]] || die "rehome needs a shared SYSROOT in $CONF"

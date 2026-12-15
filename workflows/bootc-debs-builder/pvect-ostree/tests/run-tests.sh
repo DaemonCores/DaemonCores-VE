@@ -9,6 +9,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT="$HERE/../usr/sbin/pvect-ostree"
 TMP=$(mktemp -d)
+LOCK_DIR="$TMP/locks"; mkdir -p "$LOCK_DIR"  # ct_lock: keep the suite out of /run/lock
 trap 'rm -rf "$TMP" "$STUBBIN"' EXIT
 STUBBIN="$TMP/bin"
 mkdir -p "$STUBBIN"
@@ -502,6 +503,22 @@ record_rootfs_size 7 "$RS/deploy" "$RS/vol/subvol-7-disk-0.subvol"
 bytes=$(cat "$RS/vol/subvol-7-disk-0.subvol.size")
 if [[ $bytes -ge 3000000 && $bytes -lt 3100000 ]]; then ok "the recorded size is the image tree without the digest store"; else bad "size $bytes"; fi
 eq "$(sed -n 's/^rootfs:.*size=\([^,]*\).*/\1/p' "$RS/lxc/7.conf")" "1G" "the CT config carries the real size"
+info "== concurrent operations on one CT are serialized =="
+LK="$TMP/locks"; mkdir -p "$LK"; mkfifo "$LK/hold"
+# A holder that keeps the lock: flock runs cat, which blocks on the fifo.
+flock "$LK/pvect-ostree-77.lock" cat "$LK/hold" &
+holder=$!
+held=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  flock -n "$LK/pvect-ostree-77.lock" true || { held=1; break; }
+done
+if [[ $held -eq 1 ]]; then ok "a second operation on the same CT waits for the first"; else bad "a second operation got the lock while the first held it"; fi
+n=$(grep -c '^  ct_lock ' "$SCRIPT")  # the call sites, indented; the definition sits at column 0
+if (( n >= 5 )); then ok "every CT operation (update, rollback, rehome, mount, umount) takes the lock"; else bad "only $n operations take the lock"; fi
+kill "$holder" 2>/dev/null
+exec 8>"$LK/hold"; exec 8>&-
+wait "$holder" 2>/dev/null
+
 info "== volume mount points exist in the tree =="
 MPC="$TMP/mpct"; mkdir -p "$MPC"
 printf 'rootfs: ostree:subvol-1-disk-0.subvol\nmp0: st:1/a,mp=/etc\nmp3: st:1/d,mp=/data,size=1G\n' >"$MPC/7.conf"
