@@ -5,6 +5,7 @@ package PVE::Tools;
 
 use strict;
 use warnings;
+use File::Path ();
 use JSON::PP ();
 use Exporter 'import';
 our @EXPORT_OK = qw(run_command file_read_firstline df);
@@ -61,6 +62,48 @@ sub run_command {
             return 1;
         }
         die "qemu-img: unknown op '$op'";
+    }
+
+    # The zfsdir plugin (workflows/bootc-debs-builder/zfsdir) drives the real
+    # zfs CLI: emulate the verbs it uses. Dataset state lives in the sandbox
+    # only (mountpoints under the test's temp dir).
+    if ($bin eq 'zfs') {
+        my $op = $argv[1] // '';
+        my %opt = map { split(/=/, $_, 2) } grep { /=/ } @argv;
+        my $ds = $argv[-1] // '';
+        my $emit = sub { $opts{outfunc}->($_[0]) if $opts{outfunc}; };
+        if ($op eq 'get') {
+            my $prop = $argv[5] // '';
+            $emit->('filesystem') if $prop eq 'type';
+            $emit->('yes') if $prop eq 'mounted';
+            $emit->($STATE->{zfs_used} // '1234567') if $prop eq 'used';
+            return 1;
+        }
+        if ($op eq 'create') {
+            my $mp = $opt{mountpoint} // '';
+            if ($mp ne '') {
+                File::Path::make_path($mp);
+                $STATE->{zfs_mountpoints}{$ds} = $mp;
+            }
+            $STATE->{zfs_quota}{$ds} = $opt{refquota} if defined $opt{refquota};
+            return 1;
+        }
+        if ($op eq 'destroy') {
+            my $mp = $STATE->{zfs_mountpoints}{$ds};
+            rmdir($mp) if defined($mp) && $mp =~ m{^\Q$STATE->{sandbox}\E};
+            return 1;
+        }
+        if ($op eq 'set') {
+            my ($kv) = grep { /=/ } @argv[2 .. $#argv];
+            my ($k, $v) = split(/=/, $kv // '', 2);
+            $STATE->{zfs_quota}{$ds} = $v if ($k // '') eq 'refquota';
+            return 1;
+        }
+        if ($op eq 'list') {
+            $emit->("$ds\@s1 4096 1700000000\n");
+            return 1;
+        }
+        return 1;
     }
     if ($bin eq 'qemu-nbd') {
         my $arg = $argv[1] // '';

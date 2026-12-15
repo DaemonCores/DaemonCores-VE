@@ -1,0 +1,24 @@
+Source: zfsdir
+Package: zfsdir
+Version: {{ VER }}
+Architecture: all
+Maintainer: Gabriel Guillou guillou.gabriel@gmail.com
+Homepage: https://github.com/DaemonCores/DaemonCores-VE
+Section: admin
+Priority: optional
+Depends: libpve-storage-perl, zfsutils-linux, perl, {{ DEPS }}
+Description: Proxmox VE storage plugin holding each container volume in its own ZFS dataset
+ The built-in dir storage keeps every container volume as a plain directory
+ inside one big filesystem: no per-volume quota, no per-volume snapshot, and
+ PVE reports every volume as 0 B because a directory has no size of its own.
+ This plugin keeps the exact same paths and volume names (an lxc volume is
+ still <path>/images/<vmid>/subvol-<vmid>-disk-N.subvol) but backs each one
+ with a ZFS dataset, so refquota gives the volume a real quota, zfs snapshot/
+ rollback gives it per-volume snapshots through the standard PVE hooks, and
+ the used bytes are real.
+ .
+ Nothing is preallocated: a dataset has no fixed size, so deleting files
+ returns the space at once (the shrink problem of a zvol does not exist).
+ .
+ Opt-in: register a storage of type zfsdir in /etc/pve/storage.cfg with a
+ path and a zfsroot dataset prefix.

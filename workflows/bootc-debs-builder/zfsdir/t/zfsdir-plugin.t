@@ -1,0 +1,106 @@
+#!/usr/bin/perl
+# Spec tests for the zfsdir plugin (sandboxed: the zfs binary is emulated by
+# the shared PVE::Tools stub in t/lib; nothing touches a real dataset).
+#   Run: t/run-tests.sh   (or: PERL5LIB=../qcowbind/t/lib perl t/zfsdir-plugin.t)
+use strict;
+use warnings;
+use FindBin;
+# The zfs emulator is the PVE::Tools stub shared with the qcowbind tests.
+use lib "$FindBin::Bin/../../qcowbind/t/lib";
+use lib "$FindBin::Bin/../usr/share/perl5";
+use File::Temp qw(tempdir);
+use File::Path qw(make_path);
+use Test::More;
+use PVE::Tools ();
+use PVE::Storage::Custom::ZfsDirPlugin;
+
+my $C = 'PVE::Storage::Custom::ZfsDirPlugin';
+my $tmp = tempdir('zfsdir-test.XXXXXX', TMPDIR => 1, CLEANUP => 1);
+$PVE::Tools::STATE = undef if 0; # (documentation only: state is internal)
+my $state = PVE::Tools::test_state();
+$state->{sandbox} = $tmp;
+my $scfg = { path => "$tmp/vm-disks", zfsroot => 'DATA/vm-disks', type => 'zfsdir' };
+make_path("$scfg->{path}/images");
+
+sub last_call { return join(' ', @{ $state->{commands}[-1] // [] }); }
+
+sub dies_like {
+    my ($code, $re, $label) = @_;
+    eval { $code->() };
+    like($@, $re, $label);
+}
+
+# ------------------------------------------------------------------ basics ---
+is($C->type(), 'zfsdir', 'storage type name');
+my $pd = $C->plugindata();
+ok($pd->{format}->[0]->{subvol}, 'subvol is the declared format');
+ok($pd->{content}->[0]->{rootdir}, 'rootdir content is declared');
+ok($C->properties()->{zfsroot}, 'zfsroot is the only extra property');
+
+my @p = $C->parse_volname('121/subvol-121-disk-1.subvol');
+is_deeply([ @p[0, 1, 2, 6] ], [ 'rootdir', 'subvol-121-disk-1.subvol', 121, 'subvol' ],
+    'an LXC volume parses');
+
+is($C->filesystem_path($scfg, '121/subvol-121-disk-1.subvol'),
+    "$tmp/vm-disks/images/121/subvol-121-disk-1.subvol", 'volume path mirrors the dir plugin');
+
+dies_like(sub { $C->parse_volname('121/other.raw') }, qr/unable to parse/, 'a foreign volume name is refused');
+
+# --------------------------------------------------------------- allocation ---
+my $name = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 4 * 1024 * 1024 * 1024);
+is($name, 'subvol-121-disk-1.subvol', 'the first free disk slot is named');
+like(last_call(), qr{create -o mountpoint=$tmp/vm-disks/images/121/subvol-121-disk-1\.subvol -o refquota=4194304K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$},
+    'the dataset is created at the volume path with its quota');
+ok(-d "$tmp/vm-disks/images/121/subvol-121-disk-1.subvol", 'the mountpoint exists after creation');
+
+my $name2 = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 0);
+is($name2, 'subvol-121-disk-2.subvol', 'the next free slot follows');
+unlike(last_call(), qr/refquota/, 'no size means no quota');
+
+dies_like(sub { $C->alloc_image('DATA', $scfg, 121, 'raw', undef, 0) }, qr/unsupported format/, 'raw is refused');
+
+# --------------------------------------------------------------------- sizes ---
+is($C->volume_size_info($scfg, 'DATA', '121/subvol-121-disk-1.subvol'), 1234567,
+    'the size is the dataset used bytes, not zero');
+
+$C->volume_resize($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 8 * 1024 * 1024 * 1024);
+like(last_call(), qr{set refquota=8388608K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol}, 'resize sets refquota');
+
+$C->volume_resize($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 0);
+like(last_call(), qr/refquota=none/, 'size 0 removes the quota');
+
+dies_like(sub { $C->volume_resize($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 100) },
+    qr/quota below the 1234567 bytes already used/, 'a quota below the used data is refused');
+
+# ------------------------------------------------------------------- listing ---
+my $l = $C->list_images('DATA', $scfg, 121, undef, undef);
+is(scalar(@$l), 2, 'both volumes are listed');
+is($l->[0]->{volid}, 'DATA:121/subvol-121-disk-1.subvol', 'the volid keeps the dir grammar');
+is($l->[0]->{size}, 1234567, 'the listing carries a real size');
+
+# ----------------------------------------------------------------- snapshots ---
+$C->volume_snapshot($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 'snap1');
+like(last_call(), qr{snapshot DATA/vm-disks/images/121/subvol-121-disk-1\.subvol\@snap1$}, 'snapshot through zfs');
+$C->volume_snapshot_delete($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 'snap1');
+like(last_call(), qr{destroy .*\@snap1$}, 'snapshot deletion through zfs');
+$C->volume_snapshot_rollback($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 'snap1');
+like(last_call(), qr{rollback -r .*\@snap1$}, 'rollback through zfs');
+dies_like(sub { $C->volume_snapshot($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 'bad name') },
+    qr/invalid snapshot name/, 'a snapshot name with a space is refused');
+
+my $info = $C->volume_snapshot_info($scfg, 'DATA', '121/subvol-121-disk-1.subvol');
+ok($info->{s1}, 'snapshot info lists the snapshot');
+ok($C->volume_rollback_is_possible($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 's1'), 'rollback is possible');
+ok(!$C->volume_rollback_is_possible($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 'nope'), 'an unknown snapshot cannot be rolled back');
+
+ok($C->volume_has_feature($scfg, 'snapshot', 'DATA', '121/subvol-121-disk-1.subvol', undef, 0), 'snapshot feature');
+ok($C->volume_has_feature($scfg, 'rollback', 'DATA', '121/subvol-121-disk-1.subvol', undef, 0), 'rollback feature');
+
+# ------------------------------------------------------------------ teardown ---
+$C->free_image('DATA', $scfg, '121/subvol-121-disk-1.subvol');
+like(last_call(), qr{destroy -r -f DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$}, 'destroy is recursive');
+
+my $st = $C->status('DATA', $scfg);
+ok($st->{total} > 0 && $st->{active}, 'status reports the filesystem totals');
+
+done_testing();
