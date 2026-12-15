@@ -257,6 +257,21 @@ else
   bad "compose2bootc generate"
 fi
 
+# --- real compose2bootc: base image from the configuration -------------------
+printf 'BASE=registry.invalid/conf-base:1\n' >"$TMP/gen/base.conf"
+gen_base() { # name, extra environment assignments
+  local name=$1
+  shift
+  env "$@" COMPOSE2BOOTC_CONF_FILE="$TMP/gen/base.conf" \
+    COMPOSE2BOOTC_STATE_ROOT="$TMP/gen/state" COMPOSE2BOOTC_CONF_ROOT="$TMP/gen/conf" \
+    bash "$C2B" generate "$GEN/compose.yml" --name "$name" --root >"$TMP/$name.out" 2>&1
+  grep -m1 '^FROM ' "$TMP/gen/state/$name/context/Containerfile"
+}
+check "BASE of the configuration file is used" \
+  test "$(gen_base confbase)" = "FROM registry.invalid/conf-base:1"
+check "COMPOSE2BOOTC_BASE wins over the file" \
+  test "$(gen_base envbase COMPOSE2BOOTC_BASE=registry.invalid/env-base:2)" = "FROM registry.invalid/env-base:2"
+
 if ((fail)); then
   echo "redeploy tests FAILED"
   exit 1

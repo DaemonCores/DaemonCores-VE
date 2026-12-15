@@ -44,6 +44,8 @@ FHS_VAR_PREFIX="/var/lib/${PROG}"
 # Path inside the image/CT that references the per-stack environment file.
 GUEST_CONF_ROOT="/etc/${PROG}"
 readonly CONF_FILE="${COMPOSE2BOOTC_CONF_FILE:-/etc/${PROG}/${PROG}.conf}"
+# Only the configuration file may set it: a stray BASE of the caller must not.
+BASE=""
 # shellcheck source=/dev/null
 [ -r "${CONF_FILE}" ] && . "${CONF_FILE}"
 STATE_ROOT="${COMPOSE2BOOTC_STATE_ROOT:-${STATE_ROOT}}"
@@ -56,7 +58,8 @@ VERBOSE=0
 DRY_RUN=0
 KEEP=0
 NAME=""
-BASE="${DEFAULT_BASE}"
+# COMPOSE2BOOTC_BASE, else BASE of the configuration file; --base wins.
+BASE="${COMPOSE2BOOTC_BASE:-${BASE:-${DEFAULT_BASE}}}"
 REGISTRY=""
 WORKDIR=""
 PROMOTE=0

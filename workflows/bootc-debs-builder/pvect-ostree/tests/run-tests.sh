@@ -96,7 +96,10 @@ ct_sysroot() { echo /stub/sysroot; }
 alloc_template() { echo alpine-3.20_amd64.tar.gz; }
 need_root() { :; }
 need_root  # invoked here; the code under test calls it indirectly
+# Stub of the tool check: every command the suite runs is either stubbed in
+# $STUBBIN or absent on purpose, so nothing here may die on a missing binary.
 need_tools() { :; }
+need_tools  # invoked here; the code under test calls it indirectly
 need_tools  # invoked here; the code under test calls it indirectly
 TEMPLATE_STORAGE=tmplstore
 MP_ETC_SIZE=1; MP_VAR_SIZE=16; MP_BOOTC_SIZE=16
@@ -234,6 +237,8 @@ fi
 . "$SCRIPT" >/dev/null 2>&1
 need_root() { :; }
 need_tools() { :; }
+need_root  # invoked here; the code under test calls both indirectly
+need_tools
 
 info "== composefs mount detection (zfspool rootfs regression) =="
 cat >"$STUBBIN/findmnt" <<"EOF"
@@ -328,14 +333,20 @@ fi
 info "== stack env delivery into the CT writable /etc =="
 cat >"$STUBBIN/install" <<"EOF"
 #!/bin/bash
-mode=600
+mode=600 owner="" group="" dir=0
 while (($#)); do
   case $1 in
     -m) mode=$2; shift 2 ;;
-    -o|-g) shift 2 ;;
+    -o) owner=$2; shift 2 ;;
+    -g) group=$2; shift 2 ;;
+    -d) dir=1; shift ;;
     *) break ;;
   esac
 done
+if ((dir)); then
+  mkdir -p "$1" && printf '%s %s:%s\n' "$1" "$owner" "$group" >>"$(dirname "$0")/install-dirs.log"
+  exit
+fi
 cp "$1" "$2" || exit 1
 chmod "$mode" "$2"
 EOF
@@ -349,6 +360,10 @@ COMPOSE_ENV_DIR="$TMP/secrets" COMPOSE_GUEST_ENV_DIR=/etc/compose2bootc UID_BASE
   seed_compose_env 201 "$TMP/etc-seed" "$TMP/reg/201.env"
 eq "$(cat "$TMP/etc-seed/compose2bootc/portail.env" 2>/dev/null)" "SECRET=value" "the stack env file reaches the CT /etc"
 eq "$(stat -c %a "$TMP/etc-seed/compose2bootc/portail.env" 2>/dev/null)" "600" "the delivered env file keeps mode 0600"
+# A directory owned by the host root is "nobody" in the CT: systemd-tmpfiles
+# then refuses to give the env file to the service account.
+eq "$(grep -cxF "$TMP/etc-seed/compose2bootc 100000:100000" "$STUBBIN/install-dirs.log" 2>/dev/null)" "1" \
+  "the env directory is owned by the CT root"
 
 info "== compose2bootc configurable host roots =="
 CBROOT="$HERE/../../compose2bootc/usr/sbin/compose2bootc"
@@ -403,6 +418,110 @@ STACKS_DIR="$TMP/stacks" COMPOSE_DIR="$TMP/compose" COMPOSE_ENV_DIR="$TMP/secret
   COMPOSE_GUEST_ENV_DIR=/etc/compose2bootc PVECT_TEST_CBLOG="$TMP/cb-recv.log" \
   cmd_build "$TMP/stack-src/guest-compose.yml" --name s >/dev/null 2>&1
 eq "$(cat "$TMP/cb-recv.log" 2>/dev/null)" "$TMP/stacks|$TMP/secrets|/etc/compose2bootc" "cmd_build passes the persistent roots to compose2bootc"
+info "== rehome onto the shared sysroot =="
+cat >"$STUBBIN/pct" <<"EOF"
+#!/bin/bash
+printf '%s\n' "$*" >>"${PVECT_TEST_RLOG:?}"
+case $1 in
+  status) echo "status: stopped" ;;
+  config) echo "rootfs: old-store:101/subvol-101-disk-0.subvol,size=0T" ;;
+esac
+exit 0
+EOF
+chmod +x "$STUBBIN/pct"
+RH="$TMP/rehome"; rm -rf "$RH"; mkdir -p "$RH/lxc"; LXC_CONF_DIR="$RH/lxc"
+mkdir -p "$RH/vol/pvect-ostree/sysroot/ostree" "$RH/shared/ostree/deploy/ct101" "$RH/shared/ostree/deploy/localhost-app/deploy/c1.0"
+: >"$TMP/rehome.log"
+need_root() { :; }; need_tools() { :; }
+umount_rootfs() { echo "umount" >>"$TMP/rehome.log"; }
+mount_rootfs() { echo "mount" >>"$TMP/rehome.log"; }
+composefs_mounted() { return 1; }
+subvol_path() { echo "$RH/vol"; }
+reg_load() { IMGREF=localhost/app:latest; STATEROOT=ct101; COMPOSE=/srv/app/docker-compose.yml; }
+reg_write() { echo "reg $2 $3 $4" >>"$TMP/rehome.log"; }
+cmd_deploy() { echo "deploy $1 $2 $3" >>"$TMP/rehome.log"; }
+stateroot_used_by_others() { return 1; }
+SYSROOT=""
+if (cmd_rehome 101 >/dev/null 2>&1); then bad "rehome ran without a shared SYSROOT"; else ok "rehome refuses a per-CT layout"; fi
+SYSROOT="$RH/shared"; ROOTFS_STORAGE=ostree
+printf 'rootfs: old-store:101/subvol-101-disk-0.subvol,size=0T\n' >"$LXC_CONF_DIR/101.conf"
+cat >"$STUBBIN/pvesm" <<"EOF"
+#!/bin/bash
+case $1 in
+  alloc) echo "successfully created 'ostree:subvol-101-disk-0.subvol'" ;;
+  free) echo "free $2" >>"${PVECT_TEST_PVESM:?}" ;;
+  path) echo "/nonexistent/$2" ;;
+  status) printf 'name\ttyp\tactive\ndir-a\tdir\tactive\ndir-b\tdir\tactive\n' ;;
+esac
+EOF
+chmod +x "$STUBBIN/pvesm"
+PVECT_TEST_PVESM="$TMP/rehome.pvesm" PVECT_TEST_RLOG="$TMP/rehome.pct" cmd_rehome 101 >/dev/null 2>&1 || bad "rehome failed"
+eq "$(grep -c '^deploy localhost/app:latest localhost-app ' "$TMP/rehome.log")" "1" "rehome deploys the image once under its per-image stateroot"
+eq "$(grep '^reg ' "$TMP/rehome.log")" "reg localhost-app localhost/app:latest /srv/app/docker-compose.yml" "rehome records the shared stateroot and keeps the compose source"
+if [[ -e $RH/vol/pvect-ostree/sysroot ]]; then bad "the per-CT sysroot was kept in the volume"; else ok "the per-CT sysroot is dropped from the rootfs volume"; fi
+if [[ -e $RH/shared/ostree/deploy/ct101 ]]; then bad "the old per-CT stateroot stayed in the shared sysroot"; else ok "an unused old stateroot is pruned from the shared sysroot"; fi
+if [[ -d $RH/shared/ostree/deploy/localhost-app ]]; then ok "the shared deployment is untouched"; else bad "the shared deployment was removed"; fi
+if grep -q '^rootfs: ostree:subvol-101-disk-0.subvol' "$LXC_CONF_DIR/101.conf"; then ok "the CT points at a fresh rootfs on ROOTFS_STORAGE"; else bad "rootfs line not swapped"; fi
+if grep -q '^free old-store:101/subvol-101-disk-0.subvol$' "$TMP/rehome.pvesm"; then ok "the old rootfs volume is freed after the start"; else bad "old volume not freed"; fi
+eq "$(head -1 "$TMP/rehome.log")" "umount" "the view is unmounted before the deployment"
+info "== stack update and allocation seed =="
+USR="$TMP/usreg"; rm -rf "$USR"; mkdir -p "$USR"
+printf "IMGREF='localhost/webapp:latest'\nCOMPOSE=''\n" >"$USR/201.env"
+printf "IMGREF='localhost/other:latest'\nCOMPOSE=''\n" >"$USR/202.env"
+printf "IMGREF='ghcr.io/x/img:1'\nCOMPOSE='/srv/webapp/docker-compose.yml'\n" >"$USR/203.env"
+printf "IMGREF='localhost/webapp:latest'\nCOMPOSE=''\n" >"$USR/204.env"
+LXC_CONF_DIR="$TMP/lxcconf"; mkdir -p "$LXC_CONF_DIR"
+: >"$LXC_CONF_DIR/201.conf"; : >"$LXC_CONF_DIR/202.conf"; : >"$LXC_CONF_DIR/203.conf"
+
+: >"$TMP/us.log"
+need_root() { :; }
+cmd_update() { echo "$1" >>"$TMP/us.log"; }
+cmd_update_stack webapp "$USR" >/dev/null 2>&1
+eq "$(tr '\n' ' ' <"$TMP/us.log")" "201 203 " "update-stack touches the CTs of the stack on this node only"
+cmd_update() { [[ $1 != 201 ]] || return 1; echo "$1" >>"$TMP/us.log"; }
+: >"$TMP/us.log"
+if cmd_update_stack webapp "$USR" >/dev/null 2>&1; then bad "a failing CT was not reported"; else ok "update-stack reports a failing CT"; fi
+eq "$(tr '\n' ' ' <"$TMP/us.log")" "203 " "a failing CT does not stop the others"
+TEMPLATE_STORAGE=seedst
+pvesm() { [[ $1 == path ]] && echo "$TMP/seedtmpl/${2##*/}"; }
+eq "$(alloc_template)" "pvect-seed.tar.gz" "the allocation seed has a fixed name"
+if grep -q 'etc/os-release' <<<"$(tar -tzf "$TMP/seedtmpl/pvect-seed.tar.gz")"; then ok "the allocation seed is generated locally"; else bad "no seed generated"; fi
+unset -f pvesm
+eq "$(storage_type dir-b)" "dir" "storage_type reads the plugin type of a storage"
+eq "$(volume_storage rootdir "" dir-a mp0)" "dir-a" "a writable layer follows a regular rootfs storage"
+storage_type() { [[ $1 == dir-a ]] && echo pvect-ostree || echo dir; }
+eq "$(volume_storage rootdir "" dir-a mp0)" "dir-b" "a writable layer never defaults onto the ostree storage"
+eq "$(volume_storage rootdir "" dir-a rootfs)" "dir-a" "the rootfs may use the ostree storage"
+info "== real rootfs size =="
+RS="$TMP/rs"; rm -rf "$RS"; mkdir -p "$RS/deploy/usr" "$RS/deploy/.ostree-cfs-store" "$RS/vol" "$RS/lxc"
+head -c 3000000 /dev/zero >"$RS/deploy/usr/blob"
+head -c 9000000 /dev/zero >"$RS/deploy/.ostree-cfs-store/obj"
+printf 'rootfs: ostree:subvol-7-disk-0.subvol,size=0T\nhostname: x\n' >"$RS/lxc/7.conf"
+LXC_CONF_DIR="$RS/lxc"
+record_rootfs_size 7 "$RS/deploy" "$RS/vol/subvol-7-disk-0.subvol"
+bytes=$(cat "$RS/vol/subvol-7-disk-0.subvol.size")
+if [[ $bytes -ge 3000000 && $bytes -lt 3100000 ]]; then ok "the recorded size is the image tree without the digest store"; else bad "size $bytes"; fi
+eq "$(sed -n 's/^rootfs:.*size=\([^,]*\).*/\1/p' "$RS/lxc/7.conf")" "1G" "the CT config carries the real size"
+info "== volume mount points exist in the tree =="
+MPC="$TMP/mpct"; mkdir -p "$MPC"
+printf 'rootfs: ostree:subvol-1-disk-0.subvol\nmp0: st:1/a,mp=/etc\nmp3: st:1/d,mp=/data,size=1G\n' >"$MPC/7.conf"
+LXC_CONF_DIR="$MPC"
+eq "$(ct_mountpoints 7 | tr '\n' ' ')" "/etc /data " "the mp= targets of the CT are listed"
+MT="$TMP/mptree"; rm -rf "$MT"; mkdir -p "$MT/usr/etc"
+PVECT_MOUNTPOINTS=$'/data\n/a/b\n../x' reshape_tree "$MT"
+if [[ -d $MT/data && -d $MT/a/b && ! -e $MT/../x ]]; then ok "the volume targets are created in the tree, '..' refused"; else bad "mount points not created"; fi
+info "== unchanged image skips the redeploy =="
+IDD="$TMP/idd"; mkdir -p "$IDD"
+cat >"$STUBBIN/podman" <<"EOF"
+#!/bin/bash
+[[ $1 == image && $2 == inspect ]] && echo "sha256:abc"
+EOF
+chmod +x "$STUBBIN/podman"
+if image_deployed localhost/x:latest "$IDD"; then bad "no id recorded yet reported unchanged"; else ok "a deployment without a recorded image id is redeployed"; fi
+echo "sha256:abc" >"$IDD/.pvect-image-id"
+if image_deployed localhost/x:latest "$IDD"; then ok "the same image id skips the redeploy"; else bad "same id not detected"; fi
+echo "sha256:old" >"$IDD/.pvect-image-id"
+if image_deployed localhost/x:latest "$IDD"; then bad "a changed image was skipped"; else ok "a changed image id redeploys"; fi
 if (( fail )); then
   info "pvect-ostree tests FAILED"
   exit 1

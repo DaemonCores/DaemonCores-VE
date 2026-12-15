@@ -23,6 +23,9 @@
 #   pvect-ostree templates [<name>]
 #   pvect-ostree refresh  <vmid>
 #   pvect-ostree adopt    <vmid>
+#   pvect-ostree rehome   <vmid>
+#   pvect-ostree update-stack <stack>
+#   pvect-ostree size     <vmid>
 #   pvect-ostree redeploy [--no-test] [<vmid>...]
 #                         (fresh host: rebuild images and recreate CTs)
 #   pvect-ostree load-images <vmid>
@@ -118,7 +121,7 @@ ROOTFS_STORAGE=
 UID_BASE=100000
 UID_RANGE=65536
 USERNS=/run/pvect-ostree/userns
-ALLOC_TEMPLATE_MATCH=alpine-.*amd64
+SEED_TEMPLATE=pvect-seed.tar.gz
 GUEST_MASK_UNITS=""
 COMPOSE_DIR=/var/lib/pvect-ostree/compose # recorded compose sources per stack
 # Stack-side home of the compose sources (the directory compose2bootc builds
@@ -324,7 +327,7 @@ first_active_storage() {
 default_template_storage() {
   local sid
   for sid in $(storage_ids_with_content vztmpl); do
-    if pveam list "$sid" 2>/dev/null | grep -q .; then
+    if grep -q . <<<"$(pveam list "$sid" 2>/dev/null)"; then
       echo "$sid"
       return 0
     fi
@@ -372,18 +375,62 @@ resolve_default_storages() {
 # Outputs:
 #   Storeid on stdout; error via die() when nothing usable resolves.
 #######################################
+#######################################
+# Print the PVE plugin type of a storage ('' when unknown).
+# Globals:
+#   STORAGE_CFG
+# Arguments:
+#   $1 - storeid
+#######################################
+storage_type() {
+  awk -v s="$1" '/^[^[:space:]#]/ {
+    t = $0; sub(/:.*/, "", t)
+    sid = $0; sub(/^[^:]*:[[:space:]]*/, "", sid); sub(/[[:space:]].*$/, "", sid)
+    if (sid == s) { print t; exit }
+  }' "$STORAGE_CFG"
+}
+
+#######################################
+# Like first_active_storage, but never the pvect-ostree storage: it only holds
+# the rebuildable rootfs, every writable volume belongs on redundant storage.
+# Arguments:
+#   $1 - content type
+#######################################
+first_active_data_storage() {
+  local want=$1 sid active
+  active=$(pvesm status -content "$want" 2>/dev/null \
+    | awk '$3 == "active" {print $1}')
+  for sid in $(storage_ids_with_content "$want"); do
+    [[ $(storage_type "$sid") == pvect-ostree ]] && continue
+    if grep -qxF "$sid" <<<"$active"; then
+      echo "$sid"
+      return 0
+    fi
+  done
+  return 1
+}
+
 volume_storage() {
   local want=$1 pref=$2 fallback=$3 label=$4
   if [[ -n $pref ]]; then
-    if storage_ids_with_content "$want" | grep -qxF "$pref"; then
+    if grep -qxF "$pref" <<<"$(storage_ids_with_content "$want")"; then
       echo "$pref"
       return 0
     fi
     die "storage '$pref' (volume '$label') offers no 'content $want'"
   fi
+  # Writable layers (mpN) never default onto the rootfs-only ostree storage.
+  if [[ $label == mp* && $(storage_type "$fallback") == pvect-ostree ]]; then
+    fallback=
+  fi
   if [[ -n $fallback ]] \
-    && storage_ids_with_content "$want" | grep -qxF "$fallback"; then
+    && grep -qxF "$fallback" <<<"$(storage_ids_with_content "$want")"; then
     echo "$fallback"
+    return 0
+  fi
+  if [[ $label == mp* ]]; then
+    first_active_data_storage "$want" \
+      || die "no active non-ostree storage with 'content $want' for volume '$label'"
     return 0
   fi
   first_active_storage "$want" \
@@ -483,7 +530,8 @@ deploy_path() {
   local stateroot=$1 sysroot=$2
   # Newest by mtime: commit checksums sort lexicographically, not by age, so
   # the `.0` suffix alone (find + sort) can pick a stale deployment.
-  ls -td "$sysroot/ostree/deploy/$stateroot/deploy"/*.0 2>/dev/null | head -1
+  find "$sysroot/ostree/deploy/$stateroot/deploy" -maxdepth 1 -name '*.0' -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | head -1 | cut -d' ' -f2-
 }
 
 #######################################
@@ -499,7 +547,8 @@ deploy_path() {
 deploy_path_prev() {
   local stateroot=$1 sysroot=$2
   # Second newest by mtime (same caveat as deploy_path: no lexicographic sort).
-  ls -td "$sysroot/ostree/deploy/$stateroot/deploy"/*.0 2>/dev/null | sed -n 2p
+  find "$sysroot/ostree/deploy/$stateroot/deploy" -maxdepth 1 -name '*.0' -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | sed -n 2p | cut -d' ' -f2-
 }
 
 #######################################
@@ -547,6 +596,7 @@ stateroot_used_by_others() {
   shopt -s nullglob
   for f in "$regdir"/*.env; do
     [[ $f == "$regdir/$vmid.env" ]] && continue
+    # shellcheck source=/dev/null
     other=$( . "$f" >/dev/null 2>&1; printf '%s' "${STATEROOT:-}" )
     if [[ $other == "$stateroot" ]]; then
       shopt -u nullglob
@@ -579,6 +629,7 @@ seed_compose_env() {
   local vmid=$1 etc_run=$2 reg=${3:-$(reg_file "$1")}
   local compose stack src rel dest
   [[ -r $reg ]] || return 0
+  # shellcheck source=/dev/null
   compose=$( . "$reg" >/dev/null 2>&1; printf '%s' "${COMPOSE:-}" )
   [[ -n $compose ]] || return 0
   stack=$(basename "$(dirname "$compose")")
@@ -593,7 +644,9 @@ seed_compose_env() {
     return 0
   fi
   dest="$etc_run/$rel/$stack.env"
-  mkdir -p "$(dirname "$dest")"
+  # Owned by the CT root: tmpfiles rejects the path transition otherwise.
+  install -d -m 0755 -o "$UID_BASE" -g "$UID_BASE" "$(dirname "$dest")" \
+    || die "cannot create $(dirname "$dest")"
   install -m 0600 -o "$UID_BASE" -g "$UID_BASE" "$src" "$dest" \
     || die "cannot deliver the env file for stack $stack into $dest"
 }
@@ -793,10 +846,11 @@ push_images() {
     info "loading $image into CT $vmid"
     podman save "$image" | "${run[@]}" podman load
     [[ ${PIPESTATUS[*]} == "0 0" ]] || die "cannot load $image into CT $vmid"
-    "${run[@]}" "${ctl[@]}" daemon-reload </dev/null \
+    if ! { "${run[@]}" "${ctl[@]}" daemon-reload </dev/null \
       && "${run[@]}" "${ctl[@]}" reset-failed </dev/null \
-      && "${run[@]}" "${ctl[@]}" start "$svc.service" </dev/null \
-      || die "CT $vmid: service $svc did not start"
+      && "${run[@]}" "${ctl[@]}" start "$svc.service" </dev/null; }; then
+      die "CT $vmid: service $svc did not start"
+    fi
   done <<<"$units"
 }
 
@@ -958,7 +1012,7 @@ subvol_path() {
     fi
   fi
   # Fall back to the configured dir storage.
-  for s in "$STORAGE"; do
+  for s in $STORAGE; do
     base=$(pvesm path "$s:$vmid/subvol-$vmid-disk-0.subvol" 2>/dev/null)
     if [[ -n $base ]]; then
       echo "$base"
@@ -1136,7 +1190,9 @@ build_bootc_shadow() {
       || { unstage_mp_dir "$stage"; die "cannot seed the bootc shadow from $deploy/usr/lib/bootc"; }
   fi
   mkdir -p "$shadow_run/storage"
-  chown -R "$UID_BASE:$UID_BASE" "$shadow_run"
+  if ct_is_unprivileged "$vmid"; then
+    chown -R "$UID_BASE:$UID_BASE" "$shadow_run"
+  fi
   unstage_mp_dir "$stage"
 }
 
@@ -1170,7 +1226,7 @@ stage_mp_dir() {
     echo "$mnt|"
     return 0
   fi
-  if ! blkid -o value -s TYPE "$path" 2>/dev/null | grep -q .; then
+  if ! grep -q . <<<"$(blkid -o value -s TYPE "$path" 2>/dev/null)"; then
     mkfs.ext4 -q -F "$path" || die "cannot format the fresh mp volume $path"
   fi
   dev=$(losetup --find --show "$path") || die "losetup failed for $path"
@@ -1306,13 +1362,15 @@ build_writable_layers() {
   else
     warn "guest-network helper missing: the CT network configuration is not seeded"
   fi
-  # Shift only what the host just wrote. Ids at or above UID_BASE already belong
-  # to the guest: a recursive chown on update would hand its data to root.
-  find "$etc_run" "$var_run" \( -uid "-$UID_BASE" -o -gid "-$UID_BASE" \) \
-    -exec chown -h "$UID_BASE:$UID_BASE" {} +
   # Secrets live on the persistent host store, never in the image: deliver the
   # stack env file into the writable /etc at the path the quadlets reference.
   seed_compose_env "$vmid" "$etc_run"
+  # Shift only what the host just wrote. Ids at or above UID_BASE already belong
+  # to the guest: a recursive chown on update would hand its data to root.
+  if ct_is_unprivileged "$vmid"; then
+    find "$etc_run" "$var_run" \( -uid "-$UID_BASE" -o -gid "-$UID_BASE" \) \
+      -exec chown -h "$UID_BASE:$UID_BASE" {} +
+  fi
   # mp2 (bootc shadow) stages itself; release the mp0/mp1 loops afterwards so
   # a die() inside build_bootc_shadow leaves them inspectable for the audit.
   build_bootc_shadow "$vmid" "$deploy"
@@ -1349,6 +1407,46 @@ composefs_mounted() {
 # Returns:
 #   0 on success (or already mounted); exits 1 on failure.
 #######################################
+# pvect-priv-ct: a privileged CT (no "unprivileged: 1" in its config) sees the
+# host ids directly, so its composefs view must not be id-shifted and the
+# writable layers it reads must stay root-owned.
+ct_is_unprivileged() {
+  grep -qx 'unprivileged: 1' "/etc/pve/lxc/${1}.conf"
+}
+composefs_idmap_opt() {
+  if ct_is_unprivileged "$1"; then
+    printf ',idmap=%s' "$USERNS"
+  fi
+}
+
+#######################################
+# Record the real size of a CT rootfs.
+#
+# The rootfs is the read-only composefs view of a deployment, so its size is
+# the size of the image tree. It is written beside the volume (read by the
+# storage plugin for listings) and into the rootfs line of the CT config, where
+# PVE otherwise shows the allocation placeholder 0.
+# Globals:
+#   LXC_CONF_DIR
+# Arguments:
+#   $1 - vmid
+#   $2 - deployment directory
+#   $3 - rootfs volume directory
+#######################################
+record_rootfs_size() {
+  local vmid=$1 deploy=$2 root=$3 bytes gib conf="$LXC_CONF_DIR/$1.conf"
+  bytes=$(du -sb --apparent-size --exclude=.ostree-cfs-store \
+    --exclude=.ostree.cfs "$deploy" 2>/dev/null | awk '{print $1}')
+  [[ $bytes =~ ^[0-9]+$ && $bytes -gt 0 ]] || { warn "CT $vmid: rootfs size not measured"; return 0; }
+  printf '%s\n' "$bytes" >"$root.size" 2>/dev/null \
+    || warn "CT $vmid: cannot write $root.size"
+  gib=$(( (bytes + 1073741823) / 1073741824 ))
+  if [[ -f $conf ]] && grep -q '^rootfs: ' "$conf"; then
+    sed -i "/^rootfs: /s/size=[^,]*/size=${gib}G/" "$conf" \
+      || warn "CT $vmid: cannot update the rootfs size in $conf"
+  fi
+}
+
 mount_rootfs() {
   local vmid=$1
   reg_load "$vmid"
@@ -1369,6 +1467,7 @@ mount_rootfs() {
     || warn "CT $vmid: pct options not recorded; redeploy would use the previous record"
 
   if composefs_mounted "$root"; then
+    record_rootfs_size "$vmid" "$deploy" "$root"
     return 0 # the view itself is already in place (e.g. CT already running)
   fi
 
@@ -1388,8 +1487,9 @@ mount_rootfs() {
   local basedir="$sysroot/ostree/repo/objects"
   [[ -d $store ]] && basedir="$store"
   mount -t composefs "$deploy/.ostree.cfs" \
-    -o "basedir=$basedir,idmap=$USERNS" "$root" \
+    -o "basedir=$basedir$(composefs_idmap_opt "$vmid")" "$root" \
     || die "mount.composefs failed for CT $vmid"
+  record_rootfs_size "$vmid" "$deploy" "$root"
 }
 
 #######################################
@@ -1515,15 +1615,35 @@ export_image_rootfs() {
 # Arguments:
 #   $1 - tree directory
 #######################################
+#######################################
+# Mount-point targets of a CT's extra volumes (mpN: ..., mp=/path), one per
+# line. The shared rootfs is a read-only composefs view: PVE cannot create the
+# target of a volume in it, so every directory must exist in the committed tree.
+# Globals:
+#   LXC_CONF_DIR
+# Arguments:
+#   $1 - vmid
+#######################################
+ct_mountpoints() {
+  local vmid=$1
+  [[ -r $LXC_CONF_DIR/$vmid.conf ]] || return 0
+  sed -n 's/^mp[0-9]*:.*[,[:space:]]mp=\(\/[^,]*\).*/\1/p' "$LXC_CONF_DIR/$vmid.conf"
+}
+
 reshape_tree() {
-  local tree=$1
+  local tree=$1 mp
   if [[ -d $tree/etc && ! -e $tree/usr/etc ]]; then
     cp -a "$tree/etc" "$tree/usr/etc" \
       || die "cannot copy /etc into /usr/etc (seed layout)"
   fi
   [[ -e $tree/usr/etc ]] || die "no /etc and no /usr/etc in the image"
-  rm -rf "$tree/run" "$tree/tmp" 2>/dev/null
+  rm -rf "${tree:?}/run" "${tree:?}/tmp" 2>/dev/null
   mkdir -p "$tree/run" "$tree/tmp" "$tree/var" "$tree/etc"
+  # Targets of the CT volumes (PVECT_MOUNTPOINTS, newline-separated absolute
+  # paths): empty directories, absent from the image, needed by the mount.
+  while IFS= read -r mp; do
+    [[ $mp == /* && $mp != *..* ]] && mkdir -p "$tree$mp"
+  done <<<"${PVECT_MOUNTPOINTS:-}"
 }
 
 #######################################
@@ -1562,7 +1682,7 @@ deployment_write() {
     (( i > max )) && max=$i
   done
   for (( i = max; i >= 0; i-- )); do
-    for dst in "$parent"*.$i; do
+    for dst in "$parent"*."$i"; do
       mv "$dst" "${dst%.*}.$(( i + 1 ))"
     done
   done
@@ -1606,6 +1726,21 @@ deployment_write() {
 # Returns:
 #   Exits 1 on failure.
 #######################################
+#######################################
+# True when the current deployment of a stateroot was built from the very image
+# the local store holds under that reference (same image ID): flattening and
+# committing it again would only produce an identical tree.
+# Arguments:
+#   $1 - image reference
+#   $2 - deployment directory ('' when none)
+#######################################
+image_deployed() {
+  local imgref=$1 deploy=$2 id
+  [[ -n $deploy && -r $deploy/.pvect-image-id ]] || return 1
+  id=$(podman image inspect --format '{{.Id}}' "$imgref" 2>/dev/null) || return 1
+  [[ -n $id && $id == "$(<"$deploy/.pvect-image-id")" ]]
+}
+
 cmd_deploy() {
   local imgref=${1:?usage: $PROG deploy <image-ref> <stateroot> <vmid>}
   local stateroot=${2:?usage: $PROG deploy <image-ref> <stateroot> <vmid>}
@@ -1620,7 +1755,13 @@ cmd_deploy() {
       || die "stateroot-init failed"
   fi
 
-  local work tree commit deploy
+  if image_deployed "$imgref" "$(deploy_path "$stateroot" "$sysroot")"; then
+    info "image $imgref unchanged since the current deployment of $stateroot"
+    return 0
+  fi
+
+  local work tree commit deploy img_id
+  img_id=$(podman image inspect --format '{{.Id}}' "$imgref" 2>/dev/null || true)
   work=$(mktemp -d "$sysroot/deploy-work.XXXXXX")
   tree="$work/rootfs"
   # shellcheck disable=SC2064
@@ -1646,6 +1787,7 @@ cmd_deploy() {
   existing=$(deploy_path "$stateroot" "$sysroot")
   if [[ -n $existing && $(basename "$existing") == "$commit.0" ]]; then
     info "deployment already present for stateroot $stateroot: $existing"
+    [[ -z $img_id ]] || printf '%s\n' "$img_id" >"$existing/.pvect-image-id"
     return 0
   fi
   info "deploying $imgref -> stateroot $stateroot (deployment_write)"
@@ -1653,43 +1795,43 @@ cmd_deploy() {
   deploy=$(deploy_path "$stateroot" "$sysroot")
   [[ -n $deploy ]] || die "deployment_write produced no deployment directory"
   ostree admin status --sysroot "$sysroot" 2>/dev/null || true
+  [[ -z $img_id ]] || printf '%s\n' "$img_id" >"$deploy/.pvect-image-id"
   info "deployment: $deploy (commit $commit)"
 }
 
 #######################################
-# Resolve (downloading if needed) a throwaway template used only so PVE
-# creates the dir subvol; its content is replaced by the composefs view.
+# Make sure the empty allocation seed exists and print its name.
+#
+# PVE can only allocate a container rootfs through `pct create <template>`;
+# the content is replaced by the composefs view, so the template is a constant
+# empty tree (an os-release PVE's OS detection accepts). It is generated here
+# on the storage that serves vztmpl: nothing is downloaded, nothing is
+# published per stack, and there is no template to keep up to date.
 # Globals:
-#   STORAGE, ALLOC_TEMPLATE_MATCH
+#   TEMPLATE_STORAGE, SEED_TEMPLATE
 # Outputs:
-#   Template name on stdout; errors via die().
-# Returns:
-#   Exits 1 when no template can be resolved.
+#   Template file name on stdout; errors via die().
 #######################################
 alloc_template() {
   if [[ -z $TEMPLATE_STORAGE ]]; then
     die "no storage with 'content vztmpl' found in $STORAGE_CFG (set TEMPLATE_STORAGE in $CONF)"
   fi
-  local t
-  t=$(pveam list "$TEMPLATE_STORAGE" 2>/dev/null | awk -v m="$ALLOC_TEMPLATE_MATCH" \
-    '$1 ~ m {print $1}' | sed 's#.*/##' | tail -1)
-  if [[ -z $t ]]; then
-    pveam update >/dev/null 2>&1 || true
-    local avail
-    avail=$(pveam available --section system 2>/dev/null \
-      | awk -v m="$ALLOC_TEMPLATE_MATCH" '$2 ~ m {print $2}' | tail -1)
-    # Equivalent to `[[ -n $avail ]] || die ...`, split so the (unwrappable,
-    # output-preserving) error message fits within 80 columns.
-    if [[ -z $avail ]]; then
-      die "no '$ALLOC_TEMPLATE_MATCH' template available to allocate the rootfs"
-    fi
-    pveam download "$TEMPLATE_STORAGE" "$avail" >/dev/null 2>&1 \
-      || die "template download failed"
-    t=$(pveam list "$TEMPLATE_STORAGE" 2>/dev/null | awk -v m="$ALLOC_TEMPLATE_MATCH" \
-      '$1 ~ m {print $1}' | sed 's#.*/##' | tail -1)
+  local path tmp
+  path=$(pvesm path "$TEMPLATE_STORAGE:vztmpl/$SEED_TEMPLATE") \
+    || die "cannot resolve $TEMPLATE_STORAGE:vztmpl/$SEED_TEMPLATE"
+  if [[ ! -s $path ]]; then
+    tmp=$(mktemp -d)
+    mkdir -p "$tmp/etc"
+    # PVE::LXC::Setup must recognise a distribution; the config is rewritten
+    # to the pvect-ostree posture (ostype: unmanaged) right after the create.
+    printf 'PRETTY_NAME="pvect-ostree allocation seed"\nNAME="Debian GNU/Linux"\nID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n' \
+      >"$tmp/etc/os-release"
+    printf '12/bookworm\n' >"$tmp/etc/debian_version"
+    mkdir -p "$(dirname "$path")"
+    tar -czf "$path" -C "$tmp" etc || { rm -rf "$tmp"; die "cannot create the allocation seed $path"; }
+    rm -rf "$tmp"
   fi
-  [[ -n $t ]] || die "could not resolve an allocation template"
-  echo "$t"
+  echo "$SEED_TEMPLATE"
 }
 
 #######################################
@@ -1761,7 +1903,7 @@ cmd_create() {
 
   local tmpl
   tmpl=$(alloc_template)
-  info "allocating rootfs + writable layers via pct create (template $tmpl, discarded)"
+  info "allocating rootfs + writable layers via pct create (empty seed $tmpl)"
   # Rootless podman (compose2bootc default since ticket L66) needs the FUSE
   # device for its overlay storage and /dev/net/tun for slirp4netns networking.
   # They can only be handed to the CT from the host: mknod inside is EPERM.
@@ -1793,7 +1935,7 @@ cmd_create() {
     printf '%s\n' "${lxc_lines[@]}" >>"$LXC_CONF_DIR/$vmid.conf" \
       || die "cannot restore the lxc.* lines of CT $vmid"
   fi
-  cmd_deploy "$imgref" "$stateroot" "$(ct_sysroot "$vmid")"
+  PVECT_MOUNTPOINTS=$(ct_mountpoints "$vmid") cmd_deploy "$imgref" "$stateroot" "$(ct_sysroot "$vmid")"
 
   normalise_conf "$vmid"
   mount_rootfs "$vmid"
@@ -1839,7 +1981,7 @@ cmd_update() {
   # The composefs view is read-only and shadows the per-CT sysroot: drop it
   # before deploying, or the deploy cannot write into the subvol.
   umount_rootfs "$vmid"
-  cmd_deploy "$imgref" "$STATEROOT" "$(ct_sysroot "$vmid")"
+  PVECT_MOUNTPOINTS=$(ct_mountpoints "$vmid") cmd_deploy "$imgref" "$STATEROOT" "$(ct_sysroot "$vmid")"
   reg_write "$vmid" "$STATEROOT" "$imgref" "$compose_saved"
   umount_rootfs "$vmid"
   mount_rootfs "$vmid"
@@ -1945,7 +2087,7 @@ cmd_umount() {
 cmd_retire() {
   need_root
   command -v pvesm >/dev/null 2>&1 || die "pvesm not found"
-  pvesm status 2>/dev/null | awk '{print $1}' | grep -qx "ostree" \
+  grep -qx "ostree" <<<"$(pvesm status 2>/dev/null | awk '{print $1}')" \
     || { info "storage 'ostree' already absent"; return 0; }
   local n
   n=$(pvesm list ostree 2>/dev/null | awk 'NR > 1' | wc -l)
@@ -2145,7 +2287,8 @@ record_stack_dir() {
       || warn "symlink ${link#"$tmp"/} points outside the stack directory: its target is not recorded"
   done < <(find "$tmp" -type l -print0)
   chmod 0700 "$tmp" # sibling files may hold secrets
-  rm -rf "${dest:?}" && mv "$tmp" "$dest" || die "cannot replace the stack record $dest"
+  rm -rf "${dest:?}"
+  mv "$tmp" "$dest" || die "cannot replace the stack record $dest"
 }
 
 #######################################
@@ -2192,19 +2335,24 @@ for name, spec in (doc.get("services") or {}).items():
         sys.exit(f"service {name}: variables in image:/build: are not supported")
     sys.stdout.write("".join(f + "\0" for f in [image, str(len(cmd))] + cmd))
 PY
-  while IFS= read -r -d '' image <&3; do
-    IFS= read -r -d '' n <&3
+  # The plan is read whole before the file is removed: deleting a file still
+  # open for reading is what shellcheck SC2094 warns about.
+  local plan_data=()
+  mapfile -d '' -t plan_data <"$plan"
+  rm -f "$plan"
+  local idx=0
+  while (( idx < ${#plan_data[@]} )); do
+    image=${plan_data[idx++]}
+    n=${plan_data[idx++]}
     build_args=()
-    while ((n-- > 0)); do
-      IFS= read -r -d '' arg <&3
-      build_args+=("$arg")
+    while (( n-- > 0 )); do
+      build_args+=("${plan_data[idx++]}")
     done
     podman image exists "$image" </dev/null && continue
     info "building application image $image"
     podman build "${build_args[@]}" </dev/null \
-      || { rm -f "$plan"; die "cannot build application image $image"; }
-  done 3<"$plan"
-  rm -f "$plan"
+      || die "cannot build application image $image"
+  done
 }
 
 #######################################
@@ -2323,40 +2471,12 @@ cmd_publish() {
 
   local tmp
   tmp=$(mktemp -d)
-  mkdir -p "$tmp/pvect-ostree" "$tmp/etc" "$COMPOSE_DIR/$STACK"
+  mkdir -p "$tmp/pvect-ostree" "$COMPOSE_DIR/$STACK"
   cat >"$tmp/pvect-ostree/payload.env" <<EOF
 STACK=$STACK
 IMGREF=$imgref
 COMPOSE=$COMPOSE_DIR/$STACK/docker-compose.yml
 EOF
-  # /etc/os-release lets the standard pct create path run its OS detection;
-  # it must name a distribution PVE::LXC::Setup knows (Debian) — adopt
-  # afterwards rewrites the config to the pvect-ostree posture (ostype: unmanaged).
-  cat >"$tmp/etc/os-release" <<'EOF'
-PRETTY_NAME="DaemonCores bootc compose stack (seed)"
-NAME="Debian GNU/Linux"
-ID=debian
-VERSION_ID="12"
-VERSION_CODENAME=bookworm
-EOF
-  # PVE::LXC::Setup::Debian reads /etc/debian_version next.
-  cat >"$tmp/etc/debian_version" <<'EOF'
-12/bookworm
-EOF
-  tar -czf "$tmp/$STACK.tar.gz" -C "$tmp" pvect-ostree etc \
-    || die "seed template tar failed"
-  if [[ -z $TEMPLATE_STORAGE ]]; then
-    die "no storage with 'content vztmpl' found in $STORAGE_CFG (set TEMPLATE_STORAGE in $CONF)"
-  fi
-  # The PVE 9 upload API only accepts content staged at a /var/tmp/pveupload-*
-  # temporary name (Status.pm validates the pattern); -filename alone is the
-  # public basename, -tmpfilename must point at the staged copy.
-  local stage="/var/tmp/pveupload-$(tr -dc a-f0-9 </dev/urandom | head -c16)"
-  cp "$tmp/$STACK.tar.gz" "$stage" || die "could not stage the template for upload"
-  pvesh create "/nodes/$(hostname)/storage/$TEMPLATE_STORAGE/upload" \
-    -filename "$STACK.tar.gz" -tmpfilename "$stage" -content vztmpl \
-    || { rm -f "$stage"; die "template upload to $TEMPLATE_STORAGE:vztmpl failed"; }
-  rm -f "$stage"
   cp "$tmp/pvect-ostree/payload.env" "$COMPOSE_DIR/$STACK/$STACK.payload.env"
   # The same payload lands beside the compose source the stack is built from,
   # so /var/lib/compose2bootc/<stack>/ carries the build metadata of its own
@@ -2370,7 +2490,50 @@ EOF
     "$COMPOSE_DIR/$STACK/$STACK.RELOCATIONS.txt" 2>/dev/null \
     || warn "no RELOCATIONS.txt found (kept report absent)"
   rm -rf "$tmp"
-  info "published template: pct create <vmid> $TEMPLATE_STORAGE:vztmpl/$STACK.tar.gz"
+  info "published $imgref; first deployment: $PROG create <vmid> $imgref"
+  # The rootfs is the image deployment itself: every CT already running this
+  # stack is moved onto the new build right away.
+  cmd_update_stack "$STACK"
+}
+
+#######################################
+# Update every registered CT that runs a stack's image.
+#
+# A CT belongs to a stack when its recorded compose source lives in the stack
+# directory or its image reference is localhost/<stack>[:tag]. With a shared
+# sysroot the first CT deploys the new commit and the others only remount it.
+# One CT failing never stops the others; the exit status reports it.
+# Globals:
+#   REG_DIR
+# Arguments:
+#   $1 - stack name
+#   $2 - registry directory (default: REG_DIR; tests pass a private one)
+# Outputs:
+#   Progress via info(); warnings via warn().
+# Returns:
+#   0 when every matching CT updated (or none matched), 1 otherwise.
+#######################################
+cmd_update_stack() {
+  local stack=${1:?usage: $PROG update-stack <stack>} regdir=${2:-$REG_DIR}
+  need_root
+  local f vmid rc=0 name hit=0
+  shopt -s nullglob
+  for f in "$regdir"/*.env; do
+    vmid=$(basename "$f" .env)
+    [[ $vmid =~ ^[0-9]+$ ]] || continue
+    # shellcheck source=/dev/null
+    name=$( . "$f" >/dev/null 2>&1
+      c=${COMPOSE:-}; i=${IMGREF:-}; i=${i##*/}; i=${i%%[:@]*}
+      if [[ -n $c ]]; then printf '%s %s' "$(basename "$(dirname "$c")")" "$i"; else printf ' %s' "$i"; fi )
+    [[ " $name " == *" $stack "* ]] || continue
+    [[ -f $LXC_CONF_DIR/$vmid.conf ]] || continue # registered on another node
+    hit=1
+    info "stack $stack: updating CT $vmid"
+    (cmd_update "$vmid") || { warn "CT $vmid: update failed"; rc=1; }
+  done
+  shopt -u nullglob
+  [[ $hit -eq 1 ]] || info "stack $stack: no CT runs it on this node"
+  return $rc
 }
 
 #######################################
@@ -2420,6 +2583,107 @@ cmd_refresh() {
 }
 
 #######################################
+# Move a CT onto the shared sysroot and the configured rootfs storage.
+#
+# A CT created before SYSROOT was set keeps its own sysroot INSIDE its rootfs
+# volume (stateroot ct<vmid>) on whichever storage it was created on. Rehoming
+# deploys the image once into the shared sysroot (one stateroot per image, shared
+# by every CT running it), drops the now useless per-CT sysroot from the volume,
+# and moves that volume to ROOTFS_STORAGE, so the rootfs volume only holds the
+# composefs mount point. The writable layers (mp volumes) are never touched.
+# Globals:
+#   SYSROOT, ROOTFS_STORAGE, IMGREF, STATEROOT, COMPOSE
+# Arguments:
+#   $1 - vmid
+# Outputs:
+#   Progress via info(); errors via die().
+#######################################
+cmd_rehome() {
+  local vmid=${1:?usage: $PROG rehome <vmid>}
+  need_root
+  need_tools
+  [[ -n ${SYSROOT:-} ]] || die "rehome needs a shared SYSROOT in $CONF"
+  reg_load "$vmid"
+  # shellcheck disable=SC2153  # IMGREF/STATEROOT/COMPOSE come from the registry.
+  local imgref=$IMGREF old_root=$STATEROOT compose_saved=$COMPOSE
+  local stateroot cur_st root running=0
+  stateroot=$(stateroot_for_image "$imgref" "$vmid")
+
+  [[ "$(pct status "$vmid" 2>/dev/null)" == *running* ]] && running=1
+  if [[ $running -eq 1 ]]; then
+    info "stopping CT $vmid"
+    pct shutdown "$vmid" --timeout 120 || die "pct shutdown $vmid failed"
+  fi
+  umount_rootfs "$vmid"
+
+  # The shared deployment must exist before anything of the old layout goes.
+  PVECT_MOUNTPOINTS=$(ct_mountpoints "$vmid") cmd_deploy "$imgref" "$stateroot" "$SYSROOT"
+  [[ -n $(deploy_path "$stateroot" "$SYSROOT") ]] \
+    || die "no deployment for $stateroot in $SYSROOT: the old layout is kept"
+  reg_write "$vmid" "$stateroot" "$imgref" "$compose_saved"
+
+  root=$(subvol_path "$vmid")
+  [[ -d $root ]] || die "rootfs volume missing: $root"
+  if composefs_mounted "$root"; then
+    die "the composefs view is still mounted on $root: nothing removed"
+  fi
+  rm -rf -- "${root:?}/pvect-ostree/sysroot"
+  # A stateroot left in the shared sysroot by an earlier per-CT layout goes
+  # unless another CT still runs it.
+  if [[ $old_root != "$stateroot" ]] \
+    && ! stateroot_used_by_others "$old_root" "$vmid"; then
+    ostree refs --repo="$SYSROOT/ostree/repo" --delete "ostree/$old_root" \
+      >/dev/null 2>&1 || true
+    rm -rf -- "${SYSROOT:?}/ostree/deploy/$old_root"
+  fi
+
+  # The rootfs volume on another storage is replaced by an empty one on
+  # ROOTFS_STORAGE (nothing in it is worth copying: the image deployment is the
+  # rootfs). The old volume is freed only once the CT runs on the new one.
+  local old_vol=
+  cur_st=$(pct config "$vmid" | sed -n 's/^rootfs: \([^:]*\):.*/\1/p')
+  if [[ -n $ROOTFS_STORAGE && $cur_st != "$ROOTFS_STORAGE" ]]; then
+    old_vol=$(pct config "$vmid" | sed -n 's/^rootfs: \([^,]*\).*/\1/p')
+    local new_vol
+    new_vol=$(pvesm alloc "$ROOTFS_STORAGE" "$vmid" "subvol-$vmid-disk-0.subvol" 0 \
+      --format subvol) || die "cannot allocate the rootfs volume on $ROOTFS_STORAGE"
+    case $new_vol in *"'"*) new_vol=${new_vol#*\'}; new_vol=${new_vol%%\'*} ;; esac
+    info "rootfs volume of CT $vmid: $old_vol -> $new_vol"
+    sed -i "s|^rootfs: [^,]*|rootfs: $new_vol|" "$LXC_CONF_DIR/$vmid.conf" \
+      || die "cannot point CT $vmid at $new_vol"
+  fi
+
+  mount_rootfs "$vmid"
+  [[ $running -eq 1 ]] && pct start "$vmid"
+  if [[ -n $old_vol ]]; then
+    if [[ $running -eq 0 || "$(pct status "$vmid" 2>/dev/null)" == *running* ]]; then
+      umount -R "$(pvesm path "$old_vol" 2>/dev/null)" 2>/dev/null
+      pvesm free "$old_vol" >/dev/null || warn "old rootfs volume $old_vol not freed"
+    else
+      warn "CT $vmid did not start: the old rootfs volume $old_vol is kept"
+    fi
+  fi
+  info "CT $vmid now runs on the shared deployment $stateroot ($SYSROOT)"
+}
+
+#######################################
+# Measure and record the real rootfs size of a CT (running or not).
+# Arguments:
+#   $1 - vmid
+#######################################
+cmd_size() {
+  local vmid=${1:?usage: $PROG size <vmid>}
+  need_root
+  reg_load "$vmid"
+  local deploy root
+  deploy=$(deploy_path "$STATEROOT" "$(ct_sysroot "$vmid")")
+  [[ -n $deploy ]] || die "no deployment for CT $vmid (stateroot $STATEROOT)"
+  root=$(subvol_path "$vmid")
+  record_rootfs_size "$vmid" "$deploy" "$root"
+  info "CT $vmid rootfs size recorded"
+}
+
+#######################################
 # Apply the pvect-ostree posture to a CT config (standalone entry point).
 # Globals:
 #   PROG
@@ -2462,7 +2726,7 @@ cmd_adopt() {
   info "adopting CT $vmid from seed template (stack ${stack:-?}, image $imgref)"
   local stateroot
   stateroot=$(stateroot_for_image "$imgref" "$vmid")
-  cmd_deploy "$imgref" "$stateroot" "$(ct_sysroot "$vmid")"
+  PVECT_MOUNTPOINTS=$(ct_mountpoints "$vmid") cmd_deploy "$imgref" "$stateroot" "$(ct_sysroot "$vmid")"
   reg_write "$vmid" "$stateroot" "$imgref" "${compose:-}"
   normalise_conf "$vmid"
   mount_rootfs "$vmid"
@@ -2494,7 +2758,7 @@ mount_guest_tree() {
   # composefs view is what the guest sees.
   find "$root" -mindepth 1 -print0 | xargs -0 -r rm -rf -- 2>/dev/null || true
   mount -t composefs "$base/image.cfs" \
-    -o "basedir=$base/cfs-store,idmap=$USERNS" "$root" \
+    -o "basedir=$base/cfs-store$(composefs_idmap_opt "$vmid")" "$root" \
     || die "mount.composefs failed for guest $vmid"
   # Seed the writable layers from the view itself (there is no deployment
   # tree for a guest): /etc and the bootc shadow come out of the image.
@@ -2562,7 +2826,8 @@ guest_env() {
   local root=$1 vmid=$2
   [[ -d $root ]] || die "guest rootfs directory missing: $root"
   export PVECT_ROOTFS_DIR=$root
-  export PVECT_LAYER_DIR="$(guest_base "$root" "$vmid")/layers"
+  PVECT_LAYER_DIR="$(guest_base "$root" "$vmid")/layers"
+  export PVECT_LAYER_DIR
 }
 
 cmd_guest_adopt() {
@@ -2657,7 +2922,8 @@ cmd_migrate() {
   }
 
   # Collect the legacy host-path mp lines (slot, source dir, ct mountpoint).
-  python3 - "$conf" <<'PY' >/tmp/pvect-migrate-$vmid.tsv || die "conf parse failed"
+  plan=/tmp/pvect-migrate-$vmid.tsv
+  python3 - "$conf" <<'PY' >"$plan" || die "conf parse failed"
 import re, sys
 for line in open(sys.argv[1]):
     m = re.match(r"^(mp\d+):\s*(\S+?)(?:,|$)", line)
@@ -2703,8 +2969,8 @@ PY
     info "swapping conf: $slot -> $volid"
     sed -i "s~^$slot: .*~$slot: $volid,mp=$target~" "$conf" \
       || die "conf swap failed for $slot"
-  done </tmp/pvect-migrate-$vmid.tsv
-  rm -f /tmp/pvect-migrate-$vmid.tsv
+  done <"$plan"
+  rm -f "$plan"
 
   normalise_conf "$vmid"
   [[ $was_running -eq 1 ]] && pct start "$vmid"
@@ -2781,6 +3047,9 @@ main() {
     templates) cmd_templates "$@" ;;
     refresh) cmd_refresh "$@" ;;
     adopt) cmd_adopt "$@" ;;
+    rehome) cmd_rehome "$@" ;;
+    update-stack) cmd_update_stack "$@" ;;
+    size) cmd_size "$@" ;;
     redeploy) cmd_redeploy "$@" ;;
     load-images) cmd_load_images "$@" ;;
     guest-adopt) cmd_guest_adopt "$@" ;;

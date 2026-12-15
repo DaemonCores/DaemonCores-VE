@@ -175,11 +175,10 @@ sub list_volumes {
     my ($class, $storeid, $scfg, $vmid, $content_types) = @_;
     my $sysroot = $scfg->{'pvect-sysroot'} // '/var/lib/pvect-ostree/sysroot';
 
-    if (!grep { $_ eq 'vztmpl' } @$content_types) {
-        return $class->SUPER::list_volumes($storeid, $scfg, $vmid, $content_types);
-    }
-
-    my $res = [];
+    my $want_tmpl = grep { $_ eq 'vztmpl' } @$content_types;
+    my $want_root = grep { $_ eq 'rootdir' || $_ eq 'images' } @$content_types;
+    my $res = $want_root ? _list_rootfs_volumes($storeid, $sysroot, $vmid) : [];
+    return $res if !$want_tmpl;
     my $dir = "$sysroot/$TEMPLATES_SUBDIR";
     if (opendir(my $dh, $dir)) {
         while (defined(my $fn = readdir($dh))) {
@@ -197,9 +196,48 @@ sub list_volumes {
     return $res;
 }
 
+# Rootfs volumes allocated by alloc_image live in <sysroot>/volumes/<vmid>/;
+# list them so the GUI and `pvesm list` show every container rootfs.
+# Real size of a rootfs volume, recorded by pvect-ostree when it mounts the
+# composefs view (the view is the image tree; the volume itself is empty).
+sub _rootfs_size {
+    my ($dir) = @_;
+    open(my $fh, '<', "$dir.size") or return 0;
+    my $n = <$fh>;
+    close($fh);
+    return (defined($n) && $n =~ /^(\d+)/) ? int($1) : 0;
+}
+
+sub _list_rootfs_volumes {
+    my ($storeid, $sysroot, $vmid) = @_;
+    my $res = [];
+    my $base = "$sysroot/volumes";
+    return $res if !opendir(my $bh, $base);
+    for my $id (sort grep { /^\d+$/ } readdir($bh)) {
+        next if defined($vmid) && $vmid != $id;
+        next if !opendir(my $dh, "$base/$id");
+        for my $fn (sort grep { /^subvol-\d+-disk-\d+\.subvol$/ } readdir($dh)) {
+            push @$res, {
+                volid  => "$storeid:$fn",
+                format  => 'subvol',
+                content => 'rootdir',
+                size    => _rootfs_size("$base/$id/$fn"),
+                vmid   => int($id),
+            };
+        }
+        closedir($dh);
+    }
+    closedir($bh);
+    return $res;
+}
+
 sub list_images {
     my ($class, $storeid, $scfg, $vmid, $vollist, $cache) = @_;
-    return [];
+    my $sysroot = $scfg->{'pvect-sysroot'} // '/var/lib/pvect-ostree/sysroot';
+    my $all = _list_rootfs_volumes($storeid, $sysroot, $vmid);
+    return $all if !$vollist;
+    my %want = map { $_ => 1 } @$vollist;
+    return [ grep { $want{$_->{volid}} } @$all ];
 }
 
 sub volume_size_info {
@@ -207,6 +245,10 @@ sub volume_size_info {
     if ($volname =~ m|^vztmpl/|) {
         my $path = $class->filesystem_path($scfg, $volname);
         return (-f $path) ? (-s $path) : 0;
+    }
+    if ($volname =~ m|^(subvol-(\d+)-disk-\d+\.subvol)$|) {
+        my $sysroot = $scfg->{'pvect-sysroot'} // '/var/lib/pvect-ostree/sysroot';
+        return _rootfs_size("$sysroot/volumes/$2/$1");
     }
     return 0;
 }
