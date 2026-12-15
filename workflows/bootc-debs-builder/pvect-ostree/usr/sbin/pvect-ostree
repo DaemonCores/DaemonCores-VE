@@ -2951,7 +2951,7 @@ cmd_migrate() {
   local vmid=${1:?usage: $PROG migrate <vmid>}
   need_root
   need_tools
-  local conf="/etc/pve/lxc/$1.conf"
+  local conf="$LXC_CONF_DIR/$1.conf"
   [[ -f $conf ]] || die "CT config not found: $conf"
   if ! [[ $vmid =~ ^99[0-9][0-9]$ ]]; then
     [[ ${PVECT_MIGRATE_GO:-0} == 1 ]] \
@@ -3011,7 +3011,9 @@ PY
     rsync -aHAX --numeric-ids --delete "$src/" "$volpath/" \
       || die "copy of $slot failed"
     info "swapping conf: $slot -> $volid"
-    sed -i "s~^$slot: .*~$slot: $volid,mp=$target~" "$conf" \
+    # The size travels with the volume: a dir-storage subvol carries none of
+    # its own, so a config without it shows 0 B in the GUI and in pvesm.
+    sed -i "s~^$slot: .*~$slot: $volid,mp=$target,size=${size}G~" "$conf" \
       || die "conf swap failed for $slot"
   done <"$plan"
   rm -f "$plan"

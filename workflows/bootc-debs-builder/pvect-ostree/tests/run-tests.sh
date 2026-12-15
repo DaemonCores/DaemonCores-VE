@@ -536,6 +536,33 @@ echo "sha256:abc" >"$IDD/.pvect-image-id"
 if image_deployed localhost/x:latest "$IDD"; then ok "the same image id skips the redeploy"; else bad "same id not detected"; fi
 echo "sha256:old" >"$IDD/.pvect-image-id"
 if image_deployed localhost/x:latest "$IDD"; then bad "a changed image was skipped"; else ok "a changed image id redeploys"; fi
+info "== migrate keeps the volume size in the conf =="
+# A dir-storage subvol carries no size of its own: the conf must, or PVE
+# shows 0 B for the volume (measured on gab-srv-a 121-125/130).
+LXC_CONF_DIR="$TMP/lxc"; mkdir -p "$LXC_CONF_DIR" "$TMP/src-etc"
+echo seed >"$TMP/src-etc/hostname"
+printf 'arch: amd64\nmp0: %s,mp=/etc\nrootfs: ostree:subvol-9991-disk-0.subvol,size=4G\n' \
+  "$TMP/src-etc" >"$LXC_CONF_DIR/9991.conf"
+export ROOTFS_STORAGE=dir-a
+# Dedicated stubs: pvesm allocates the volid and resolves it inside $TMP.
+cat >"$STUBBIN/pvesm" <<PVESM
+#!/bin/bash
+case "\$1" in
+  status) printf 'name\ttyp\tactive\ndir-a\tdir\tactive\n' ;;
+  alloc) echo "dir-a:subvol-9991-disk-1.subvol" ;;
+  path) echo "$TMP/vol9991" ;;
+  *) echo stub ;;
+esac
+PVESM
+chmod +x "$STUBBIN/pvesm"
+( cd "$TMP" && cmd_migrate 9991 ) >/dev/null 2>"$TMP/mig.err"
+line=$(grep "^mp0:" "$LXC_CONF_DIR/9991.conf")
+if [[ $line == *,size=[0-9]*G && $line == *",mp=/etc"* ]]; then
+  ok "the migrated mp line carries its size"
+else
+  bad "migrated mp without size: $line ($(head -c 300 "$TMP/mig.err"))"
+fi
+
 info "== a container that never stops aborts the update =="
 # Only the stop wait is real here: the registry and the deployment steps are
 # stubbed, and sleep is a no-op stub so the 30 × 2 s bound costs nothing.
