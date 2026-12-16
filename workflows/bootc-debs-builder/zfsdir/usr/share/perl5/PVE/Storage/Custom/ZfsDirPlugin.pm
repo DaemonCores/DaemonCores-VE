@@ -29,7 +29,7 @@ package PVE::Storage::Custom::ZfsDirPlugin;
 use strict;
 use warnings;
 
-use PVE::Tools qw(run_command df);
+use PVE::Tools qw(run_command);
 use PVE::Storage::Plugin;
 
 use base qw(PVE::Storage::Plugin);
@@ -56,9 +56,39 @@ sub properties {
     };
 }
 
+# SectionConfig only accepts the keys listed here ('unexpected property'
+# otherwise), so the dir-storage keys this type uses are declared explicitly.
+sub options {
+    return {
+        path                    => { fixed => 1 },
+        'content-dirs'          => { optional => 1 },
+        nodes                   => { optional => 1 },
+        shared                  => { optional => 1 },
+        disable                 => { optional => 1 },
+        'prune-backups'         => { optional => 1 },
+        'max-protected-backups' => { optional => 1 },
+        content                 => { optional => 1 },
+        format                  => { optional => 1 },
+        is_mountpoint           => { optional => 1 },
+        bwlimit                 => { optional => 1 },
+        zfsroot                 => { optional => 1 },
+    };
+}
+
 sub plugindata {
     return {
-        content => [{ images => 1, rootdir => 1 }, { rootdir => 1 }],
+        # Same content offer as the dir storage: the volume types (images,
+        # rootdir) are the dataset-backed ones; iso/vztmpl/backup/snippets stay
+        # plain files in the dir layout (dump/, template/cache/, ...), so the
+        # storage can keep hosting backups and templates without a second
+        # storage definition.
+        content => [
+            {
+                images => 1, rootdir => 1, vztmpl => 1, iso => 1,
+                backup => 1, snippets => 1, none => 1, import => 1,
+            },
+            { images => 1, rootdir => 1 },
+        ],
         format  => [{ subvol => 1 }, 'subvol'],
     };
 }
@@ -77,7 +107,14 @@ sub _zfs {
 sub _run {
     my ($args) = @_;
     my $out = '';
-    run_command([_zfs(), @$args], outfunc => sub { $out .= $_[0] });
+    my $err = '';
+    # stderr is collected instead of printed: callers probe datasets that may
+    # legitimately be absent ("dataset does not exist" is a normal answer when
+    # a volume has not been migrated yet) and must not flood the task log.
+    run_command([_zfs(), @$args],
+        outfunc => sub { $out .= $_[0] },
+        errfunc => sub { $err .= $_[0] },
+        errmsg  => "zfs @$args failed");
     $out =~ s/\s+$//;
     return $out;
 }
@@ -102,12 +139,19 @@ sub parse_volname {
     } elsif ($volname =~ m!^(\d+)/(vm-\d+-disk-\d+\.subvol)$!) {
         return ('images', $2, $1, undef, undef, 0, 'subvol');
     }
-    die "unable to parse zfsdir volume name '$volname'\n";
+    # Everything else (vztmpl/, backup/, iso/, snippets/, import/) follows the
+    # dir storage grammar and lives as a plain file in its subdir.
+    return $class->SUPER::parse_volname($volname);
 }
 
 sub filesystem_path {
     my ($class, $scfg, $volname, $snapname) = @_;
     my ($vtype, $name, $vmid) = $class->parse_volname($volname);
+    # Only the two volume types are dataset-backed; the rest is plain files at
+    # the dir layout (super handles them, including the backup/iso subdirs).
+    if ($vtype ne 'rootdir' && $vtype ne 'images') {
+        return $class->SUPER::filesystem_path($scfg, $volname, $snapname);
+    }
     my $path = $scfg->{path} . '/images/' . $vmid . '/' . $name;
     return $path . '@' . $snapname if defined($snapname);
     return $path;
@@ -124,9 +168,22 @@ sub path {
 # snapshots, which is what an operator expects to see against the quota.
 sub volume_size_info {
     my ($class, $scfg, $storeid, $volname, $timeout) = @_;
+    my ($vtype) = $class->parse_volname($volname);
+    return $class->SUPER::volume_size_info($scfg, $storeid, $volname, $timeout)
+        if $vtype ne 'rootdir' && $vtype ne 'images';
     my $ds = _dataset($scfg, $volname);
-    my $used = _run(['get', '-Hp', '-o', 'value', 'used', $ds]);
-    return 0 + ($used eq '-' ? 0 : $used);
+    my $used = eval { _run(['get', '-Hp', '-o', 'value', 'used', $ds]) };
+    return 0 + $used if defined($used) && $used ne '-';
+    # Not a dataset (yet): a volume still living as a plain directory (the
+    # state before its migration) is measured on disk instead of reported as
+    # 0 B. The path is the same either way.
+    my $path = $class->filesystem_path($scfg, $volname);
+    return 0 if !-d $path;
+    my $out = '';
+    run_command(['/usr/bin/du', '-sb', '--apparent-size', '--', $path],
+        outfunc => sub { $out .= $_[0] });
+    my ($bytes) = $out =~ m/^(\d+)/;
+    return $bytes ? 0 + $bytes : 0;
 }
 
 sub volume_resize {
@@ -153,7 +210,9 @@ sub alloc_image {
     my $volname = "$vmid/$name";
     my $ds = _dataset($scfg, $volname);
     my $mountpoint = $scfg->{path} . "/images/$vmid/$name";
-    my @args = ('create', '-o', "mountpoint=$mountpoint");
+    # -p: the intermediate <zfsroot>/images[/<vmid>] datasets do not exist on a
+    # fresh storage and zfs refuses to create a child without its parent.
+    my @args = ('create', '-p', '-o', "mountpoint=$mountpoint");
     push @args, ('-o', 'refquota=' . int($size / 1024) . 'K') if $size;
     _run([@args, $ds]);
     return $name;
@@ -164,6 +223,24 @@ sub free_image {
     my $ds = _dataset($scfg, $volname);
     _run(['destroy', '-r', '-f', $ds]);
     return undef;
+}
+
+# Is $path a mount point in this process' mount namespace?
+sub _is_mounted {
+    my ($path) = @_;
+    open(my $fh, '<', '/proc/self/mountinfo') or die "cannot read mountinfo: $!\n";
+    while (my $line = <$fh>) {
+        my @f = split(/ /, $line);
+        next if @f < 5;
+        my $mp = $f[4];
+        $mp =~ s/\\([0-7]{3})/chr(oct($1))/ge;    # mountinfo escaping
+        if ($mp eq $path) {
+            close($fh);
+            return 1;
+        }
+    }
+    close($fh);
+    return 0;
 }
 
 sub _readdir {
@@ -195,12 +272,23 @@ sub list_images {
     return $res;
 }
 
+# The volumes are plain directories of the host filesystem (each one the
+# mountpoint of its dataset), exactly like a dir storage.
+#
+# Mount state is read from /proc/self/mountinfo, NOT from the ZFS 'mounted'
+# property: that property is tracked per mount namespace, and this hook also
+# runs from the lxc-start pre-start hook, which lives in the container's own
+# namespace - the inherited mount shows in its mountinfo while ZFS still
+# answers 'no' there. Mounting here is impossible anyway (the pre-start hook
+# runs under the lxc-start AppArmor profile, which denies mounting a ZFS
+# filesystem: "DENIED ... comm=zfs fstype=zfs flags=rw,noatime"), so a volume
+# that really is unmounted is reported, never mounted behind PVE's back.
 sub activate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
     return 1 if defined($snapname);
-    my $ds = _dataset($scfg, $volname);
-    my $mounted = _run(['get', '-Hp', '-o', 'value', 'mounted', $ds]);
-    _run(['mount', $ds]) if $mounted ne 'yes';
+    my $path = $class->filesystem_path($scfg, $volname);
+    die "zfsdir: $path is not mounted - run 'zfs mount -a'\n"
+        if !_is_mounted($path);
     return 1;
 }
 
@@ -279,8 +367,10 @@ sub status {
     my ($class, $storeid, $scfg, $cache) = @_;
     my $path = $scfg->{path};
     die "storage definition has no path\n" if !$path;
-    my $res = df($path, 2);
-    return { %$res, active => 1 };
+    # PVE::Tools::df is not in @EXPORT_OK: call it fully qualified.
+    my $res = PVE::Tools::df($path, 2) // die "cannot stat the filesystem of $path\n";
+    # PVE::Storage::storage_info expects a LIST (total, avail, used, active).
+    return ($res->{total}, $res->{avail}, $res->{used}, 1);
 }
 
 sub activate_storage {
@@ -294,6 +384,11 @@ sub activate_storage {
         outfunc => sub { $fstype .= $_[0] });
     $fstype =~ s/\s+//g;
     die "zfsroot '$scfg->{zfsroot}' is not a ZFS dataset\n" if $fstype ne 'filesystem';
+    # No mount here: this hook also runs from the lxc-start pre-start hook,
+    # whose AppArmor profile forbids mounting a ZFS filesystem (denied with
+    # flags "rw, noatime" for every volume). Datasets are mounted when they
+    # are created and at boot by zfs-mount.service (zfs mount -a); a volume
+    # found unmounted at start is reported by activate_volume.
     return 1;
 }
 

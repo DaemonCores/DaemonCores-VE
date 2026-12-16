@@ -1240,6 +1240,14 @@ stage_mp_dir() {
 #######################################
 # Release a staged mp target ("<dir>|<dev>"). No-op for passthrough entries
 # (empty dev) and for targets that were already mounted.
+#
+# Only what stage_mp_dir mounted is released: the loop device it attached, or
+# the temporary staging directory it created. A passthrough ("<dir>|") is a
+# plain directory the caller owns - it can legitimately BE a mountpoint (a
+# per-volume ZFS dataset), and unmounting it would detach the volume from the
+# host; ZFS then reports "dataset is busy" and the volume is missing at the
+# next guest start (observed: pct start failed with every mp volume unmounted
+# right after the seed step).
 # Arguments:
 #   $1 - staging descriptor returned by stage_mp_dir
 #######################################
@@ -1247,7 +1255,9 @@ unstage_mp_dir() {
   local stage=${1:-} dir dev
   dir=${stage%%|*}
   dev=${stage#*|}
-  mountpoint -q "$dir" && umount "$dir"
+  if [[ -n $dev || $dir == /var/tmp/pvect-mp-stage.* ]]; then
+    mountpoint -q "$dir" && umount "$dir"
+  fi
   [[ -n $dev ]] && losetup -d "$dev"
   [[ $dir == /var/tmp/pvect-mp-stage.* ]] && rmdir "$dir"
   return 0

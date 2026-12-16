@@ -15,4 +15,36 @@ sub list_volumes {
     return [];
 }
 
+# The file-content grammar of the real base class (dir layout), enough for a
+# plugin that delegates everything but its own volume types.
+sub parse_volname {
+    my ($class, $volname) = @_;
+    if ($volname =~ m!^vztmpl/([^/]+\.tar\.gz)$!) {
+        return ('vztmpl', $1, undef, undef, undef, undef, 'raw');
+    } elsif ($volname =~ m!^backup/([^/]+)$!) {
+        return ('backup', $1, undef, undef, undef, undef, 'raw');
+    } elsif ($volname =~ m!^iso/([^/]+)$!) {
+        return ('iso', $1, undef, undef, undef, undef, 'raw');
+    } elsif ($volname =~ m!^snippets/([^/]+)$!) {
+        return ('snippets', $1, undef, undef, undef, undef, 'raw');
+    }
+    die "unable to parse directory volume name '$volname'\n";
+}
+
+sub filesystem_path {
+    my ($class, $scfg, $volname, $snapname) = @_;
+    my ($vtype, $name) = $class->parse_volname($volname);
+    my %sub = (
+        vztmpl => 'template/cache', backup => 'dump', iso => 'template/iso',
+        snippets => 'snippets',
+    );
+    return "$scfg->{path}/$sub{$vtype}/$name";
+}
+
+sub volume_size_info {
+    my ($class, $scfg, $storeid, $volname, $timeout) = @_;
+    my $path = $class->filesystem_path($scfg, $volname);
+    return -f $path ? -s $path : 0;
+}
+
 1;

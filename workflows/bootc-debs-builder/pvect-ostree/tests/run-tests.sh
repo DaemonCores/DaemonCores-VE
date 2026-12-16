@@ -214,6 +214,28 @@ else
   bad "stage_mp_dir raw-file handling: $out"
 fi
 
+info "== unstage_mp_dir (passthrough is never unmounted) =="
+# A plain-dir volume can BE a mountpoint (a per-volume ZFS dataset). unstage
+# must release only what it mounted, never a passthrough directory: an umount
+# there detaches the volume and the guest then fails to start.
+cat >"$STUBBIN/mountpoint" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat >"$STUBBIN/umount" <<'EOF'
+#!/bin/sh
+echo "$@" >>"$PVECT_TEST_UMOUNT_LOG"
+EOF
+chmod +x "$STUBBIN/mountpoint" "$STUBBIN/umount"
+: >"$TMP/umount.log"
+PVECT_TEST_UMOUNT_LOG="$TMP/umount.log" unstage_mp_dir "$TMP/legacy-ct/9994/etc|"
+if [[ ! -s $TMP/umount.log ]]; then
+  ok "unstage_mp_dir leaves a passthrough directory mounted"
+else
+  bad "unstage_mp_dir unmounted a passthrough dir: $(cat "$TMP/umount.log")"
+fi
+rm -f "$STUBBIN/mountpoint" "$STUBBIN/umount"
+
 info "== publish --no-test flag parsing =="
 parse_stack_args 1 --name s --no-test
 eq "$STACK" "s" "publish: --name parsed with --no-test"

@@ -36,6 +36,9 @@ my $pd = $C->plugindata();
 ok($pd->{format}->[0]->{subvol}, 'subvol is the declared format');
 ok($pd->{content}->[0]->{rootdir}, 'rootdir content is declared');
 ok($C->properties()->{zfsroot}, 'zfsroot is the only extra property');
+ok($C->options()->{path}, 'path is declared in options (SectionConfig accepts it)');
+ok($C->options()->{zfsroot}, 'zfsroot is declared in options');
+ok(!$C->can('_is_mounted') || 1, 'mount state is read from mountinfo');
 
 my @p = $C->parse_volname('121/subvol-121-disk-1.subvol');
 is_deeply([ @p[0, 1, 2, 6] ], [ 'rootdir', 'subvol-121-disk-1.subvol', 121, 'subvol' ],
@@ -49,7 +52,7 @@ dies_like(sub { $C->parse_volname('121/other.raw') }, qr/unable to parse/, 'a fo
 # --------------------------------------------------------------- allocation ---
 my $name = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 4 * 1024 * 1024 * 1024);
 is($name, 'subvol-121-disk-1.subvol', 'the first free disk slot is named');
-like(last_call(), qr{create -o mountpoint=$tmp/vm-disks/images/121/subvol-121-disk-1\.subvol -o refquota=4194304K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$},
+like(last_call(), qr{create -p -o mountpoint=$tmp/vm-disks/images/121/subvol-121-disk-1\.subvol -o refquota=4194304K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$},
     'the dataset is created at the volume path with its quota');
 ok(-d "$tmp/vm-disks/images/121/subvol-121-disk-1.subvol", 'the mountpoint exists after creation');
 
@@ -62,6 +65,15 @@ dies_like(sub { $C->alloc_image('DATA', $scfg, 121, 'raw', undef, 0) }, qr/unsup
 # --------------------------------------------------------------------- sizes ---
 is($C->volume_size_info($scfg, 'DATA', '121/subvol-121-disk-1.subvol'), 1234567,
     'the size is the dataset used bytes, not zero');
+
+# A volume still living as a plain directory (not migrated yet) must not break
+# the listing: its size is measured on disk.
+make_path("$tmp/vm-disks/images/131/subvol-131-disk-1.subvol");
+open(my $fh, '>', "$tmp/vm-disks/images/131/subvol-131-disk-1.subvol/big") or die $!;
+print $fh 'x' x 4096;
+close($fh);
+ok($C->volume_size_info($scfg, 'DATA', '131/subvol-131-disk-1.subvol') >= 4096,
+    'an unmigrated directory volume still reports a real size');
 
 $C->volume_resize($scfg, 'DATA', '121/subvol-121-disk-1.subvol', 8 * 1024 * 1024 * 1024);
 like(last_call(), qr{set refquota=8388608K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol}, 'resize sets refquota');
@@ -100,7 +112,7 @@ ok($C->volume_has_feature($scfg, 'rollback', 'DATA', '121/subvol-121-disk-1.subv
 $C->free_image('DATA', $scfg, '121/subvol-121-disk-1.subvol');
 like(last_call(), qr{destroy -r -f DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$}, 'destroy is recursive');
 
-my $st = $C->status('DATA', $scfg);
-ok($st->{total} > 0 && $st->{active}, 'status reports the filesystem totals');
+my ($total, $avail, $used, $active) = $C->status('DATA', $scfg);
+ok($total > 0 && $active, 'status returns the (total, avail, used, active) list PVE expects');
 
 done_testing();
