@@ -24,4 +24,18 @@ else
     fail=1
 fi
 
+if bash t/migrate-tests.sh 2>&1 | tail -1 | grep -q "ALL zfsdir-migrate tests PASSED"; then
+    echo "bash: migrate helper spec tests PASSED"
+else
+    echo "bash: migrate helper spec tests FAILED" >&2
+    fail=1
+fi
+
+if bash -n usr/sbin/zfsdir-migrate; then
+    echo "bash: migrate helper compiles"
+else
+    echo "bash: migrate helper compile FAILED" >&2
+    fail=1
+fi
+
 exit $fail

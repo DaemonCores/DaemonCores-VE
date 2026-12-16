@@ -1,0 +1,121 @@
+#!/bin/bash
+#
+# zfsdir-migrate - convert one existing dir-storage container volume into a
+# ZFS dataset at the very same path, without renaming anything PVE knows.
+#
+# The conversion is additive and reversible by hand: the original tree is
+# moved aside, a dataset is created at the original path, the data is copied
+# into it and the file count and byte count are compared. The old tree is
+# NEVER deleted here - removing it is an explicit act, printed at the end.
+#
+# Usage:
+#   zfsdir-migrate check   <storeid> <volname>
+#   zfsdir-migrate migrate <storeid> <volname> [--quota <size>]
+#
+# <volname> is the volume name as PVE reports it: <vmid>/subvol-<vmid>-disk-N.subvol
+#
+# Configuration is read from /etc/pve/storage.cfg (PVECT_STORAGE_CFG
+# overrides it in tests): the stanza must be a zfsdir one, its 'path' is the
+# volume root and its 'zfsroot' the dataset prefix.
+set -euo pipefail
+
+PROG=$(basename "$0")
+CONF=${PVECT_STORAGE_CFG:-/etc/pve/storage.cfg}
+RSYNC=${ZFSDIR_RSYNC:-rsync}
+ZFS=${ZFSDIR_ZFS:-zfs}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+info() { echo "$PROG: $*"; }
+
+usage() {
+  sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+# Print "path<TAB>zfsroot" of a zfsdir stanza.
+storage_conf() {
+  local sid=$1
+  awk -v sid="$sid" '
+    /^[a-z]+:/ { in_s = ($1 == "zfsdir:" && $2 == sid) ; next }
+    in_s && $1 == "path"    { p = $2 }
+    in_s && $1 == "zfsroot" { r = $2 }
+    END { if (p == "" || r == "") exit 1; print p "\t" r }
+  ' "$CONF"
+}
+
+main() {
+  [ $# -ge 3 ] || usage
+  local cmd=$1 sid=$2 vol=$3 quota=
+  shift 3
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --quota) quota=${2:?--quota needs a size (16G, 512M, ...)}; shift 2 ;;
+      *) usage ;;
+    esac
+  done
+
+  [[ $vol =~ ^([0-9]+)/([a-z0-9-]+\.subvol)$ ]] \
+    || die "'$vol' is not a dir container volume (<vmid>/subvol-<vmid>-disk-N.subvol)"
+
+  local conf
+  conf=$(storage_conf "$sid") \
+    || die "no zfsdir storage '$sid' with both path and zfsroot in $CONF"
+  local path=${conf%%$'\t'*} root=${conf#*$'\t'}
+  [ -d "$path" ] || die "storage path '$path' does not exist"
+
+  local dir="$path/images/$vol"
+  local ds="$root/images/$vol"
+
+  [ -d "$dir" ] || die "'$dir' does not exist (already migrated?)"
+  [ -L "$dir" ] && die "'$dir' is a symlink - refusing"
+  "$ZFS" list -H -o name "$ds" >/dev/null 2>&1 \
+    && die "dataset '$ds' already exists; nothing to do"
+  # A dataset mounted here is an already migrated volume.
+  "$ZFS" get -H -o value type "$dir" >/dev/null 2>&1 \
+    && die "'$dir' is already a ZFS dataset"
+
+  # Count and size of what has to arrive on the other side.
+  local files bytes
+  files=$(find "$dir" -xdev -type f | wc -l)
+  bytes=$(du -sb --apparent-size "$dir" | cut -f1)
+  info "volume  $vol: $files files, $bytes bytes (apparent)"
+
+  if [ "$cmd" = check ]; then
+    info "ready to migrate '$vol' to dataset '$ds' (quota: ${quota:-none})"
+    return 0
+  fi
+  [ "$cmd" = migrate ] || usage
+
+  # Every consumer must be stopped: the caller owns that decision, so the
+  # check is explicit rather than guessed from the guest type.
+  local src="$dir.zfsdir-source"
+  [ -e "$src" ] && die "'$src' already exists - a previous run did not finish; resolve it by hand"
+  mv "$dir" "$src" || die "cannot move '$dir' aside"
+  if ! "$ZFS" create "$ds"; then
+    if ! mv "$src" "$dir"; then
+      die "zfs create failed AND the tree could not be moved back - repair by hand: '$src'"
+    fi
+    die "zfs create '$ds' failed - original tree restored"
+  fi
+  [ "$quota" ] && "$ZFS" set "refquota=$quota" "$ds"
+
+  if ! "$RSYNC" -aHAX --numeric-ids "$src/" "$dir/"; then
+    info "rsync failed - the dataset stays in place, the source tree is intact at $src"
+    exit 1
+  fi
+
+  local nfiles nbytes
+  nfiles=$(find "$dir" -xdev -type f | wc -l)
+  nbytes=$(du -sb --apparent-size "$dir" | cut -f1)
+  if [ "$nfiles" != "$files" ] || [ "$nbytes" != "$bytes" ]; then
+    info "MISMATCH after copy: $nfiles/$files files, $nbytes/$bytes bytes"
+    info "the source tree is intact at $src - do not remove it"
+    exit 1
+  fi
+
+  info "migrated: $vol is now the dataset '$ds' ($nfiles files, $nbytes bytes)"
+  info "verify the guest starts, then remove the source tree: rm -rf '$src'"
+  "$ZFS" get -H -o value refquota "$ds" | sed 's/^/'"$PROG"': refquota /'
+}
+
+main "$@"
