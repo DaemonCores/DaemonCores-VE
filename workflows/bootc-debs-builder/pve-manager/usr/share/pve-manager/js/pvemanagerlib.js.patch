@@ -18,6 +18,19 @@
                  return `${Proxmox.Utils.defaultText} (${defaultBios})`;
              } else if (value === 'seabios') {
                  return 'SeaBIOS';
+@@ -2590,6 +2590,12 @@
+                 faIcon: 'folder',
+                 backups: false,
+             },
++            zfsdir: {
++                name: 'ZFS directory',
++                ipanel: 'DirInputPanel',
++                faIcon: 'folder',
++                backups: false,
++            },
+             pbs: {
+                 name: 'Proxmox Backup Server',
+                 ipanel: 'PBSInputPanel',
 @@ -18064,6 +18064,10 @@ Ext.define('PVE.tree.ResourceTree', {
                  iconCls: 'fa fa-cube',
                  text: gettext('LXC Container'),

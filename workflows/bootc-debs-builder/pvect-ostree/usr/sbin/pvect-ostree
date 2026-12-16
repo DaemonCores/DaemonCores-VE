@@ -11,6 +11,8 @@
 #                         [--mp2-storage S] [pct-option ...]
 #   pvect-ostree update   <vmid> [<image-ref>]
 #   pvect-ostree rollback <vmid>
+#   pvect-ostree snapshot|snapshot-rollback|snapshot-delete <vmid> <name>
+#   pvect-ostree snapshot-mount <vmid> <name> <dir>
 #   pvect-ostree remount-all
 #   pvect-ostree mount    <vmid>
 #   pvect-ostree normalise <vmid>
@@ -552,6 +554,45 @@ deploy_path_prev() {
 }
 
 #######################################
+# Print the commit a deployment directory was checked out from.
+# Arguments:
+#   $1 - deployment directory (<commit>.<index>)
+#######################################
+deploy_commit() {
+  local name=${1##*/}
+  printf '%s\n' "${name%.*}"
+}
+
+#######################################
+# Print the deployment directory holding a commit (its index moves on every
+# deploy), or nothing when it is gone.
+# Arguments:
+#   $1 - stateroot; $2 - sysroot; $3 - commit
+#######################################
+deploy_of_commit() {
+  find "$2/ostree/deploy/$1/deploy" -maxdepth 1 -type d -name "$3.*" 2>/dev/null \
+    | head -1
+}
+
+#######################################
+# Print the deployment a container runs: the one a rollback pinned (PIN in the
+# registry, cleared by the next update), else the newest of its stateroot.
+# Globals:
+#   PIN, STATEROOT (registry, loaded by the caller)
+# Arguments:
+#   $1 - vmid; $2 - sysroot
+#######################################
+ct_deploy_path() {
+  if [[ -n ${PIN:-} ]]; then
+    deploy_of_commit "$STATEROOT" "$2" "$PIN"
+  else
+    deploy_path "$STATEROOT" "$2"
+  fi
+}
+
+snap_file() { echo "$REG_DIR/$1.snap/$2"; }
+
+#######################################
 # Print the registry file path for a container.
 # Globals:
 #   REG_DIR
@@ -572,6 +613,7 @@ reg_file() { echo "$REG_DIR/$1.env"; }
 #   Exits 1 when the container is unmanaged.
 #######################################
 reg_load() {
+  PIN=
   local f
   f=$(reg_file "$1")
   [[ -r $f ]] || die "container $1 is not managed by pvect-ostree ($f absent)"
@@ -1402,8 +1444,10 @@ build_writable_layers() {
 #######################################
 composefs_mounted() {
   local dir=$1 fstype
-  fstype=$(findmnt -rn -M "$dir" -o FSTYPE 2>/dev/null) || return 1
-  [[ $fstype == composefs ]]
+  # The kernel reports a composefs view as source "composefs", type "overlay".
+  # The last line is the mount on top of the directory.
+  fstype=$(findmnt -rn -M "$dir" -o SOURCE,FSTYPE 2>/dev/null) || return 1
+  [[ ${fstype##*$'\n'} == *composefs* ]]
 }
 
 #######################################
@@ -1469,7 +1513,7 @@ mount_rootfs() {
   [[ -d $root ]] || die "rootfs subvol missing: $root (was the CT created?)"
   # Shared host sysroot when configured, else the per-CT one inside the volume.
   sysroot=$(ct_sysroot "$vmid")
-  deploy=$(deploy_path "$STATEROOT" "$sysroot")
+  deploy=$(ct_deploy_path "$vmid" "$sysroot")
   [[ -n $deploy ]] || die "no deployment for CT $vmid (stateroot $STATEROOT)"
 
   # A stale record must not keep a container from starting: say so and go on.
@@ -1499,6 +1543,9 @@ mount_rootfs() {
   mount -t composefs "$deploy/.ostree.cfs" \
     -o "basedir=$basedir$(composefs_idmap_opt "$vmid")" "$root" \
     || die "mount.composefs failed for CT $vmid"
+  # What a snapshot must pin: the deployment mounted now, which may be older
+  # than the newest one of a shared stateroot.
+  deploy_commit "$deploy" >"$REG_DIR/$vmid.deployed"
   record_rootfs_size "$vmid" "$deploy" "$root"
 }
 
@@ -1512,7 +1559,10 @@ mount_rootfs() {
 umount_rootfs() {
   local vmid=$1 root
   root=$(subvol_path "$vmid")
-  mountpoint -q "$root" 2>/dev/null && umount -R "$root" 2>/dev/null
+  # Every layer: earlier releases stacked one view per mount.
+  while composefs_mounted "$root"; do
+    umount -R "$root" 2>/dev/null || break
+  done
   return 0
 }
 
@@ -2069,6 +2119,11 @@ cmd_rollback() {
   [[ "$(pct status "$vmid" 2>/dev/null)" == *running* ]] && running=1
   [[ $running -eq 1 ]] && pct shutdown "$vmid" --timeout 60 2>/dev/null
 
+  if compgen -G "$REG_DIR/*.snap/*" >/dev/null \
+    && grep -qxF -- "$(deploy_commit "$(deploy_path "$STATEROOT" "$sysroot")")" "$REG_DIR"/*.snap/*; then
+    die "the current deployment is held by a CT snapshot: delete it first"
+  fi
+
   # Undeploy the current (index 0) so the previous becomes current.
   ostree admin undeploy --sysroot "$sysroot" --stateroot "$STATEROOT" 0 \
     || warn "ostree undeploy reported an error; continuing"
@@ -2076,6 +2131,90 @@ cmd_rollback() {
   mount_rootfs "$vmid"
   [[ $running -eq 1 ]] && pct start "$vmid"
   info "CT $vmid rolled back to previous deployment"
+}
+
+#######################################
+# Snapshot of the rootfs: it is immutable, so record which deployment the CT
+# runs. The writable layers are PVE volumes and are snapshotted by PVE.
+# Arguments:
+#   $1 - vmid; $2 - snapshot name
+#######################################
+cmd_snapshot() {
+  local vmid=${1:?usage: $PROG snapshot <vmid> <name>}
+  local name=${2:?usage: $PROG snapshot <vmid> <name>}
+  need_root
+  ct_lock "$vmid"
+  reg_load "$vmid"
+  local commit='' deploy
+  [[ -r $REG_DIR/$vmid.deployed ]] && commit=$(<"$REG_DIR/$vmid.deployed")
+  if [[ -z $commit ]]; then
+    deploy=$(ct_deploy_path "$vmid" "$(ct_sysroot "$vmid")")
+    [[ -n $deploy ]] || die "no deployment for CT $vmid"
+    commit=$(deploy_commit "$deploy")
+  fi
+  mkdir -p "$REG_DIR/$vmid.snap"
+  [[ ! -e $(snap_file "$vmid" "$name") ]] || die "CT $vmid: snapshot $name exists"
+  echo "$commit" >"$(snap_file "$vmid" "$name")"
+}
+
+#######################################
+# Print the deployment directory a snapshot recorded; die when it is gone.
+# Arguments:
+#   $1 - vmid; $2 - snapshot name
+#######################################
+snapshot_deploy() {
+  local f deploy
+  f=$(snap_file "$1" "$2")
+  [[ -r $f ]] || die "CT $1: no snapshot $2"
+  deploy=$(deploy_of_commit "$STATEROOT" "$(ct_sysroot "$1")" "$(<"$f")")
+  [[ -n $deploy ]] || die "CT $1: the deployment of snapshot $2 is gone"
+  printf '%s\n' "$deploy"
+}
+
+cmd_snapshot_rollback() {
+  local vmid=${1:?usage: $PROG snapshot-rollback <vmid> <name>}
+  local name=${2:?usage: $PROG snapshot-rollback <vmid> <name>}
+  need_root
+  ct_lock "$vmid"
+  reg_load "$vmid"
+  local deploy commit
+  deploy=$(snapshot_deploy "$vmid" "$name") || exit 1
+  commit=$(deploy_commit "$deploy")
+  sed -i '/^PIN=/d' "$(reg_file "$vmid")"
+  echo "PIN=$commit" >>"$(reg_file "$vmid")"
+  # The next mount builds the view from the pinned deployment.
+  umount_rootfs "$vmid"
+}
+
+cmd_snapshot_delete() {
+  local vmid=${1:?usage: $PROG snapshot-delete <vmid> <name>}
+  local name=${2:?usage: $PROG snapshot-delete <vmid> <name>}
+  need_root
+  ct_lock "$vmid"
+  rm -f -- "$(snap_file "$vmid" "$name")"
+  # The directory goes with its last snapshot.
+  local dir="$REG_DIR/$vmid.snap"
+  if [[ -d $dir && -z $(ls -A "$dir") ]]; then
+    rmdir -- "$dir"
+  fi
+}
+
+# Read-only view of a snapshot at a given directory (vzdump snapshot mode).
+cmd_snapshot_mount() {
+  local vmid=${1:?usage: $PROG snapshot-mount <vmid> <name> <dir>}
+  local name=${2:?usage: $PROG snapshot-mount <vmid> <name> <dir>}
+  local dir=${3:?usage: $PROG snapshot-mount <vmid> <name> <dir>}
+  need_root
+  reg_load "$vmid"
+  pin_userns
+  local deploy store basedir
+  deploy=$(snapshot_deploy "$vmid" "$name") || exit 1
+  basedir="$(ct_sysroot "$vmid")/ostree/repo/objects"
+  store="$deploy/.ostree-cfs-store"
+  [[ -d $store ]] && basedir="$store"
+  mount -t composefs "$deploy/.ostree.cfs" \
+    -o "basedir=$basedir$(composefs_idmap_opt "$vmid")" "$dir" \
+    || die "mount.composefs failed for CT $vmid snapshot $name"
 }
 
 #######################################
@@ -2258,7 +2397,8 @@ cmd_destroy() {
   fi
   pct destroy "$vmid" --purge 2>/dev/null
   rm -f "$(reg_file "$vmid")" "$REG_DIR/$vmid.pct"
-  rm -rf "${STATE_DIR:?}/$vmid" "${STATE_DIR:?}/$vmid.env"
+  rm -rf "${STATE_DIR:?}/$vmid" "${STATE_DIR:?}/$vmid.env" \
+    "${STATE_DIR:?}/$vmid.snap" "${STATE_DIR:?}/$vmid.deployed"
   info "CT $vmid destroyed (stateroot $stateroot purged)"
 }
 
@@ -2658,6 +2798,7 @@ cmd_rehome() {
   need_tools
   [[ -n ${SYSROOT:-} ]] || die "rehome needs a shared SYSROOT in $CONF"
   reg_load "$vmid"
+  [[ ! -d $REG_DIR/$vmid.snap ]] || die "CT $vmid has snapshots: delete them before rehome"
   # shellcheck disable=SC2153  # IMGREF/STATEROOT/COMPOSE come from the registry.
   local imgref=$IMGREF old_root=$STATEROOT compose_saved=$COMPOSE
   local stateroot cur_st root running=0
@@ -3089,6 +3230,10 @@ main() {
     create) cmd_create "$@" ;;
     update) cmd_update "$@" ;;
     rollback) cmd_rollback "$@" ;;
+    snapshot) cmd_snapshot "$@" ;;
+    snapshot-rollback) cmd_snapshot_rollback "$@" ;;
+    snapshot-delete) cmd_snapshot_delete "$@" ;;
+    snapshot-mount) cmd_snapshot_mount "$@" ;;
     mount) cmd_mount "$@" ;;
     umount) cmd_umount "$@" ;;
     normalise) cmd_normalise "$@" ;;

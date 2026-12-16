@@ -1,0 +1,43 @@
+--- a/usr/share/perl5/PVE/LXC.pm
++++ b/usr/share/perl5/PVE/LXC.pm
+@@ -2318,6 +2318,21 @@
+                                 $mount_path,
+                             ],
+                         );
++                    } elsif ($scfg->{type} eq 'zfsdir') {
++                        my (undef, $volname) = PVE::Storage::parse_volume_id($volid);
++                        my $dataset = PVE::Storage::Plugin->lookup('zfsdir')
++                            ->dataset($scfg, $volname);
++                        PVE::Tools::run_command([
++                            'mount', '-o', 'ro', @extra_opts, '-t', 'zfs',
++                            "$dataset\@$snapname", $mount_path,
++                        ]);
++                    } elsif ($scfg->{type} eq 'pvect-ostree') {
++                        my (undef, undef, $owner) =
++                            PVE::Storage::parse_volname($storage_cfg, $volid);
++                        PVE::Tools::run_command([
++                            '/usr/sbin/pvect-ostree', 'snapshot-mount', $owner,
++                            $snapname, $mount_path,
++                        ]);
+                     } else {
+                         die "cannot mount subvol snapshots for storage type '$scfg->{type}'\n";
+                     }
+@@ -2689,7 +2704,7 @@
+ 
+     eval {
+         my $do_format = 0;
+-        if (PVE::Storage::Common::content_allows($scfg->{content}, 'ct-vol') && $scfg->{path}) {
++        if (PVE::Storage::Common::content_allows($scfg->{content}, 'ct-vol') && $scfg->{path} && $scfg->{type} ne 'zfsdir') {
+             if ($size_kb > 0 && !($scfg->{type} eq 'btrfs' && $scfg->{quotas})) {
+                 $volid =
+                     PVE::Storage::vdisk_alloc($storecfg, $storage, $vmid, 'raw', undef, $size_kb);
+@@ -2699,7 +2714,8 @@
+                     $size_kb);
+                 $needs_chown = 1;
+             }
+-        } elsif ($scfg->{type} eq 'zfspool') {
++        } elsif ($scfg->{type} eq 'zfspool' || $scfg->{type} eq 'zfsdir') {
++            # one dataset per volume, the size being its quota
+             $volid =
+                 PVE::Storage::vdisk_alloc($storecfg, $storage, $vmid, 'subvol', undef, $size_kb);
+             $needs_chown = 1;

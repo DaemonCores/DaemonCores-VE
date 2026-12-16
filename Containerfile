@@ -71,6 +71,8 @@ RUN chmod +x /usr/sbin/policy-rc.d \
         powerctl \
         dc-firewall-seed \
         dc-config-zfs \
+        pve-container \
+        zfsdir \
         pvect-ostree \
         compose2bootc \
         dc-gpu-lxc \

@@ -112,7 +112,7 @@ sub _run {
     # legitimately be absent ("dataset does not exist" is a normal answer when
     # a volume has not been migrated yet) and must not flood the task log.
     run_command([_zfs(), @$args],
-        outfunc => sub { $out .= $_[0] },
+        outfunc => sub { $out .= "$_[0]\n" },    # one call per line
         errfunc => sub { $err .= $_[0] },
         errmsg  => "zfs @$args failed");
     $out =~ s/\s+$//;
@@ -122,13 +122,29 @@ sub _run {
 sub _root {
     my ($scfg) = @_;
     my $root = $scfg->{zfsroot} // '';
-    die "storage definition has no zfsroot\n" if $root eq '';
+    return $root if $root ne '';
+    # A stanza created from the web UI carries only 'path': the dataset is the
+    # one mounted there.
+    my $path = $scfg->{path} // die "storage definition has no path\n";
+    $root = _run(['list', '-H', '-o', 'name', $path]);
+    die "no ZFS dataset holds '$path'\n" if $root eq '';
     return $root;
 }
 
 sub _dataset {
     my ($scfg, $volname) = @_;
-    return _root($scfg) . '/images/' . $volname;
+    # pvedaemon runs in taint mode and names read from a directory or an API
+    # call are tainted: only regex captures may reach an exec().
+    my (undef, $name, $vmid) = PVE::Storage::Custom::ZfsDirPlugin->parse_volname($volname);
+    my ($root) = _root($scfg) =~ m!^([A-Za-z0-9_.:/ -]+)$!
+        or die "invalid zfsroot\n";
+    return "$root/images/$vmid/$name";
+}
+
+# Public: PVE::LXC mounts a snapshot by dataset name (vzdump snapshot mode).
+sub dataset {
+    my ($class, $scfg, $volname) = @_;
+    return _dataset($scfg, $volname);
 }
 
 sub parse_volname {
@@ -153,8 +169,9 @@ sub filesystem_path {
         return $class->SUPER::filesystem_path($scfg, $volname, $snapname);
     }
     my $path = $scfg->{path} . '/images/' . $vmid . '/' . $name;
-    return $path . '@' . $snapname if defined($snapname);
-    return $path;
+    $path .= '@' . $snapname if defined($snapname);
+    # PVE core reads owner and type from the list form.
+    return wantarray ? ($path, $vmid, $vtype) : $path;
 }
 
 sub path {
@@ -164,16 +181,23 @@ sub path {
 
 # ---------------------------------------------------------------- volumes ---
 
-# Bytes actually held by the volume. 'used' (not 'usedbydataset') includes the
-# snapshots, which is what an operator expects to see against the quota.
+# PVE sizes copies and moves from the returned size, so it is the quota; a
+# volume without one reports what it holds ('used' includes its snapshots).
 sub volume_size_info {
     my ($class, $scfg, $storeid, $volname, $timeout) = @_;
     my ($vtype) = $class->parse_volname($volname);
     return $class->SUPER::volume_size_info($scfg, $storeid, $volname, $timeout)
         if $vtype ne 'rootdir' && $vtype ne 'images';
     my $ds = _dataset($scfg, $volname);
-    my $used = eval { _run(['get', '-Hp', '-o', 'value', 'used', $ds]) };
-    return 0 + $used if defined($used) && $used ne '-';
+    my $props = eval { _run(['get', '-Hp', '-o', 'value', 'refquota,used', $ds]) };
+    # Only a volume that is not a dataset (yet) is measured on disk; any other
+    # failure must surface instead of silently walking the whole tree.
+    die $@ if $@ && $@ !~ /does not exist/;
+    if (defined($props)) {
+        my ($quota, $used) = split(/\s+/, $props);
+        my $size = $quota ? 0 + $quota : 0 + $used;
+        return wantarray ? ($size, 'subvol', 0 + $used, undef) : $size;
+    }
     # Not a dataset (yet): a volume still living as a plain directory (the
     # state before its migration) is measured on disk instead of reported as
     # 0 B. The path is the same either way.
@@ -193,6 +217,7 @@ sub volume_resize {
     my $quota = $size ? int($size / 1024) . 'K' : 'none';
     if ($quota ne 'none') {
         my $used = 0 + _run(['get', '-Hp', '-o', 'value', 'used', $ds]);
+        ($quota) = $quota =~ /^(\d+K)$/ or die "invalid size\n";
         die "refusing a quota below the $used bytes already used\n" if $used > $size;
     }
     _run(['set', "refquota=$quota", $ds]);
@@ -202,26 +227,34 @@ sub volume_resize {
 sub alloc_image {
     my ($class, $storeid, $scfg, $vmid, $fmt, $name, $size) = @_;
     die "unsupported format '$fmt'\n" if defined($fmt) && $fmt ne 'subvol';
-    if (!defined($name)) {
+    if (!$name) {
         my $n = 1;
         $n++ while -d $scfg->{path} . "/images/$vmid/subvol-$vmid-disk-$n.subvol";
         $name = "subvol-$vmid-disk-$n.subvol";
     }
     my $volname = "$vmid/$name";
     my $ds = _dataset($scfg, $volname);
-    my $mountpoint = $scfg->{path} . "/images/$vmid/$name";
+    my $mountpoint = $class->filesystem_path($scfg, $volname);
+    if ($size) { ($size) = $size =~ /^(\d+)$/ or die "invalid size\n"; }
     # -p: the intermediate <zfsroot>/images[/<vmid>] datasets do not exist on a
     # fresh storage and zfs refuses to create a child without its parent.
     my @args = ('create', '-p', '-o', "mountpoint=$mountpoint");
-    push @args, ('-o', 'refquota=' . int($size / 1024) . 'K') if $size;
+    # alloc_image receives KiB (volume_resize receives bytes).
+    push @args, ('-o', "refquota=${size}K") if $size;
     _run([@args, $ds]);
-    return $name;
+    return $volname;
 }
 
 sub free_image {
     my ($class, $storeid, $scfg, $volname) = @_;
     my $ds = _dataset($scfg, $volname);
     _run(['destroy', '-r', '-f', $ds]);
+    my ($mnt) = $class->filesystem_path($scfg, $volname);
+    rmdir($mnt); # the mountpoint zfs may leave behind; only an empty one goes
+    # Like the dir storage, leave nothing behind for a vmid without volumes.
+    my (undef, undef, $vmid) = $class->parse_volname($volname);
+    my $dir = "$scfg->{path}/images/$vmid";
+    _run(['destroy', $ds =~ s!/[^/]+$!!r]) if -d $dir && !_readdir($dir);
     return undef;
 }
 
@@ -264,7 +297,7 @@ sub list_images {
             push @$res, {
                 volid  => $volid,
                 format => 'subvol',
-                size   => $class->volume_size_info($scfg, $storeid, $volname),
+                size   => scalar($class->volume_size_info($scfg, $storeid, $volname)),
                 vmid   => int($id),
             };
         }
@@ -301,7 +334,7 @@ sub deactivate_volume {
 
 sub volume_snapshot {
     my ($class, $scfg, $storeid, $volname, $snap) = @_;
-    die "invalid snapshot name\n" if $snap !~ /^[A-Za-z0-9_-]+$/;
+    ($snap) = $snap =~ /^([A-Za-z0-9_-]+)$/ or die "invalid snapshot name\n";
     my $ds = _dataset($scfg, $volname);
     _run(['snapshot', $ds . '@' . $snap]);
     return 1;
@@ -309,7 +342,7 @@ sub volume_snapshot {
 
 sub volume_snapshot_delete {
     my ($class, $scfg, $storeid, $volname, $snap) = @_;
-    die "invalid snapshot name\n" if $snap !~ /^[A-Za-z0-9_-]+$/;
+    ($snap) = $snap =~ /^([A-Za-z0-9_-]+)$/ or die "invalid snapshot name\n";
     my $ds = _dataset($scfg, $volname);
     _run(['destroy', $ds . '@' . $snap]);
     return 1;
@@ -317,7 +350,7 @@ sub volume_snapshot_delete {
 
 sub volume_snapshot_rollback {
     my ($class, $scfg, $storeid, $volname, $snap) = @_;
-    die "invalid snapshot name\n" if $snap !~ /^[A-Za-z0-9_-]+$/;
+    ($snap) = $snap =~ /^([A-Za-z0-9_-]+)$/ or die "invalid snapshot name\n";
     my $ds = _dataset($scfg, $volname);
     _run(['rollback', '-r', $ds . '@' . $snap]);
     return 1;
@@ -326,7 +359,7 @@ sub volume_snapshot_rollback {
 sub volume_snapshot_info {
     my ($class, $scfg, $storeid, $volname) = @_;
     my $ds = _dataset($scfg, $volname);
-    my $out = _run(['list', '-H', '-t', 'snapshot', '-o', 'name,used,creation', '-r', $ds]);
+    my $out = _run(['list', '-Hp', '-t', 'snapshot', '-o', 'name,used,creation', '-r', $ds]);
     my $res = {};
     for my $line (split(/\n/, $out)) {
         my ($full, $used, $creation) = split(/\s+/, $line);
@@ -383,7 +416,7 @@ sub activate_storage {
     run_command([_zfs(), 'get', '-Hp', '-o', 'value', 'type', _root($scfg)],
         outfunc => sub { $fstype .= $_[0] });
     $fstype =~ s/\s+//g;
-    die "zfsroot '$scfg->{zfsroot}' is not a ZFS dataset\n" if $fstype ne 'filesystem';
+    die "storage '$storeid': no ZFS filesystem dataset at its zfsroot\n" if $fstype ne 'filesystem';
     # No mount here: this hook also runs from the lxc-start pre-start hook,
     # whose AppArmor profile forbids mounting a ZFS filesystem (denied with
     # flags "rw, noatime" for every volume). Datasets are mounted when they

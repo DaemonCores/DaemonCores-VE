@@ -86,7 +86,6 @@ sub parse_volname {
 
 sub filesystem_path {
     my ($class, $scfg, $volname, $snapname) = @_;
-    die "snapshots are not supported by pvect-ostree\n" if defined($snapname);
     my $sysroot = $scfg->{'pvect-sysroot'} // '/var/lib/pvect-ostree/sysroot';
     if ($volname =~ m|^vztmpl/(.+)$|) {
         my $path = "$sysroot/$TEMPLATES_SUBDIR/$1";
@@ -119,7 +118,8 @@ sub status {
 
 sub activate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
-    die "snapshots are not supported by pvect-ostree\n" if defined($snapname);
+    # A snapshot is mounted by PVE::LXC through pvect-ostree snapshot-mount.
+    return 1 if defined($snapname);
     my @v = $class->parse_volname($volname);
     return 1 if $v[0] eq 'vztmpl';
     my $vmid = $v[2];
@@ -158,8 +158,48 @@ sub _pvect_out {
     return $out;
 }
 
+# Snapshots of a rootfs: the view is immutable, so a snapshot only names the
+# deployment the CT runs (pvect-ostree). Names are regex captures: pvedaemon
+# runs in taint mode.
+sub _snapshot_cmd {
+    my ($class, $verb, $volname, $snap) = @_;
+    my (undef, undef, $vmid) = $class->parse_volname($volname);
+    ($vmid) = ($vmid // '') =~ /^(\d+)$/ or die "not a container volume: $volname\n";
+    ($snap) = $snap =~ /^([A-Za-z0-9_-]+)$/ or die "invalid snapshot name\n";
+    run_command([PVECT, $verb, $vmid, $snap]);
+    return undef;
+}
+
+sub volume_snapshot {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    return $class->_snapshot_cmd('snapshot', $volname, $snap);
+}
+
+sub volume_snapshot_rollback {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    return $class->_snapshot_cmd('snapshot-rollback', $volname, $snap);
+}
+
+sub volume_snapshot_delete {
+    my ($class, $scfg, $storeid, $volname, $snap, $running) = @_;
+    return $class->_snapshot_cmd('snapshot-delete', $volname, $snap);
+}
+
+sub volume_rollback_is_possible {
+    my ($class, $scfg, $storeid, $volname, $snap, $blockers) = @_;
+    return 1;
+}
+
+sub volume_has_feature {
+    my ($class, $scfg, $feature, $storeid, $volname, $snapname, $running) = @_;
+    return 1 if $feature eq 'snapshot' && $volname !~ m|^vztmpl/|;
+    return undef;
+}
+
 sub deactivate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
+    # A snapshot view is its mounter's to unmount; the live one stays.
+    return 1 if defined($snapname);
     my @v = $class->parse_volname($volname);
     return 1 if $v[0] eq 'vztmpl';
     my (undef, undef, $vmid) = $class->parse_volname($volname);

@@ -50,21 +50,25 @@ is($C->filesystem_path($scfg, '121/subvol-121-disk-1.subvol'),
 dies_like(sub { $C->parse_volname('121/other.raw') }, qr/unable to parse/, 'a foreign volume name is refused');
 
 # --------------------------------------------------------------- allocation ---
-my $name = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 4 * 1024 * 1024 * 1024);
-is($name, 'subvol-121-disk-1.subvol', 'the first free disk slot is named');
+my $name = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 4 * 1024 * 1024);    # KiB, as PVE passes it
+is($name, '121/subvol-121-disk-1.subvol', 'the first free disk slot is named');
 like(last_call(), qr{create -p -o mountpoint=$tmp/vm-disks/images/121/subvol-121-disk-1\.subvol -o refquota=4194304K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$},
     'the dataset is created at the volume path with its quota');
 ok(-d "$tmp/vm-disks/images/121/subvol-121-disk-1.subvol", 'the mountpoint exists after creation');
 
 my $name2 = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 0);
-is($name2, 'subvol-121-disk-2.subvol', 'the next free slot follows');
+is($name2, '121/subvol-121-disk-2.subvol', 'the next free slot follows');
 unlike(last_call(), qr/refquota/, 'no size means no quota');
 
 dies_like(sub { $C->alloc_image('DATA', $scfg, 121, 'raw', undef, 0) }, qr/unsupported format/, 'raw is refused');
 
 # --------------------------------------------------------------------- sizes ---
-is($C->volume_size_info($scfg, 'DATA', '121/subvol-121-disk-1.subvol'), 1234567,
-    'the size is the dataset used bytes, not zero');
+is($C->volume_size_info($scfg, 'DATA', '121/subvol-121-disk-1.subvol'), 4294967296,
+    'the size of a volume with a quota is that quota');
+is($C->volume_size_info($scfg, 'DATA', '121/subvol-121-disk-2.subvol'), 1234567,
+    'without a quota the size is the used bytes');
+is_deeply([ $C->volume_size_info($scfg, 'DATA', '121/subvol-121-disk-1.subvol') ],
+    [ 4294967296, 'subvol', 1234567, undef ], 'list form: size, format, used, parent');
 
 # A volume still living as a plain directory (not migrated yet) must not break
 # the listing: its size is measured on disk.

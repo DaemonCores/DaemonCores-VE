@@ -56,6 +56,13 @@ packages:
           VER_SUFFIX: +bootc5
           EXTRA_EXEC: usr/sbin/ifupdown2-autoconf usr/sbin/domain-set
         upstream: ifupdown2
+      # PVE::LXC allocates a zfsdir volume as a subvol carrying its quota
+      # (upstream only does so for the literal 'zfspool' type).
+      pve-container:
+        env:
+          PKG: pve-container
+          VER_SUFFIX: +dcve1
+        upstream: pve-container
 
   - name: custom
     variant-env: PKG
