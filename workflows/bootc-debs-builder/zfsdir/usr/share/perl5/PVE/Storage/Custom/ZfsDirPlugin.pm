@@ -72,6 +72,7 @@ sub options {
         is_mountpoint           => { optional => 1 },
         bwlimit                 => { optional => 1 },
         zfsroot                 => { optional => 1 },
+        preallocation           => { optional => 1 },
     };
 }
 
@@ -89,7 +90,9 @@ sub plugindata {
             },
             { images => 1, rootdir => 1 },
         ],
-        format  => [{ subvol => 1 }, 'subvol'],
+        # VM disks are image files in one dataset per VM, handled by the dir
+        # code; containers ask for 'subvol' explicitly.
+        format  => [{ raw => 1, qcow2 => 1, vmdk => 1, subvol => 1 }, 'qcow2'],
     };
 }
 
@@ -111,10 +114,14 @@ sub _run {
     # stderr is collected instead of printed: callers probe datasets that may
     # legitimately be absent ("dataset does not exist" is a normal answer when
     # a volume has not been migrated yet) and must not flood the task log.
-    run_command([_zfs(), @$args],
-        outfunc => sub { $out .= "$_[0]\n" },    # one call per line
-        errfunc => sub { $err .= $_[0] },
-        errmsg  => "zfs @$args failed");
+    eval {
+        run_command([_zfs(), @$args],
+            outfunc => sub { $out .= "$_[0]\n" },    # one call per line
+            errfunc => sub { $err .= "$_[0]\n" },
+            errmsg  => "zfs @$args failed");
+    };
+    # run_command's message does not carry the collected stderr.
+    die "$@$err" if $@;
     $out =~ s/\s+$//;
     return $out;
 }
@@ -138,7 +145,49 @@ sub _dataset {
     my (undef, $name, $vmid) = PVE::Storage::Custom::ZfsDirPlugin->parse_volname($volname);
     my ($root) = _root($scfg) =~ m!^([A-Za-z0-9_.:/ -]+)$!
         or die "invalid zfsroot\n";
-    return "$root/images/$vmid/$name";
+    return $vmid ? "$root/images/$vmid/$name" : "$root/share/$name";
+}
+
+# A volume held by its own dataset; anything else is a plain file.
+sub _is_subvol {
+    my ($volname) = @_;
+    return $volname =~ m!\.subvol$!;
+}
+
+# A shared volume is attached to several containers, so no single container's
+# snapshot or rollback may touch it: like a bind mount, it stays out of them.
+sub _is_share {
+    my ($volname) = @_;
+    return $volname =~ m!^share/!;
+}
+
+# Host id of a container's root, so that unprivileged containers can write.
+sub _root_id {
+    my ($file) = @_;
+    open(my $fh, '<', $file) or return undef;
+    while (my $line = <$fh>) {
+        return $1 if $line =~ /^root:(\d+):\d+$/;
+    }
+    return undef;
+}
+
+# The dataset holding all image files of one guest.
+sub _guest_dataset {
+    my ($scfg, $vmid) = @_;
+    ($vmid) = $vmid =~ /^(\d+)$/ or die "invalid vmid\n";
+    my ($root) = _root($scfg) =~ m!^([A-Za-z0-9_.:/ -]+)$!
+        or die "invalid zfsroot\n";
+    return ("$root/images/$vmid", "$scfg->{path}/images/$vmid");
+}
+
+sub _ensure_guest_dataset {
+    my ($scfg, $vmid) = @_;
+    my ($ds, $mountpoint) = _guest_dataset($scfg, $vmid);
+    return if eval { _run(['list', '-H', '-o', 'name', $ds]); 1 };
+    die $@ if $@ !~ /does not exist/;
+    my ($dir) = $mountpoint =~ m!^(/.*)$! or die "storage path must be absolute\n";
+    _run(['create', '-p', '-o', "mountpoint=$dir", $ds]);
+    return;
 }
 
 # Public: PVE::LXC mounts a snapshot by dataset name (vzdump snapshot mode).
@@ -150,6 +199,10 @@ sub dataset {
 sub parse_volname {
     my ($class, $volname) = @_;
 
+    if ($volname =~ m!^share/(share-[A-Za-z0-9_.-]+\.subvol)$!) {
+        # A volume no guest owns: destroying a container leaves it alone.
+        return ('rootdir', $1, 0, undef, undef, 0, 'subvol');    # owner 0: nobody
+    }
     if ($volname =~ m!^(\d+)/(subvol-\d+-disk-\d+\.subvol)$!) {
         return ('rootdir', $2, $1, undef, undef, 0, 'subvol');
     } elsif ($volname =~ m!^(\d+)/(vm-\d+-disk-\d+\.subvol)$!) {
@@ -163,14 +216,15 @@ sub parse_volname {
 sub filesystem_path {
     my ($class, $scfg, $volname, $snapname) = @_;
     my ($vtype, $name, $vmid) = $class->parse_volname($volname);
-    # Only the two volume types are dataset-backed; the rest is plain files at
-    # the dir layout (super handles them, including the backup/iso subdirs).
-    if ($vtype ne 'rootdir' && $vtype ne 'images') {
+    # Only subvolumes are dataset-backed; the rest is plain files at the dir
+    # layout (super handles them, including the backup/iso subdirs).
+    if (!_is_subvol($volname)) {
         return $class->SUPER::filesystem_path($scfg, $volname, $snapname);
     }
-    my $path = $scfg->{path} . '/images/' . $vmid . '/' . $name;
+    my $path = $scfg->{path} . ($vmid ? "/images/$vmid/" : '/share/') . $name;
     $path .= '@' . $snapname if defined($snapname);
     # PVE core reads owner and type from the list form.
+    # Owner 0 (nobody) for a shared volume: PVE compares it to the guest's vmid.
     return wantarray ? ($path, $vmid, $vtype) : $path;
 }
 
@@ -185,9 +239,8 @@ sub path {
 # volume without one reports what it holds ('used' includes its snapshots).
 sub volume_size_info {
     my ($class, $scfg, $storeid, $volname, $timeout) = @_;
-    my ($vtype) = $class->parse_volname($volname);
     return $class->SUPER::volume_size_info($scfg, $storeid, $volname, $timeout)
-        if $vtype ne 'rootdir' && $vtype ne 'images';
+        if !_is_subvol($volname);
     my $ds = _dataset($scfg, $volname);
     my $props = eval { _run(['get', '-Hp', '-o', 'value', 'refquota,used', $ds]) };
     # Only a volume that is not a dataset (yet) is measured on disk; any other
@@ -213,6 +266,8 @@ sub volume_size_info {
 sub volume_resize {
     my ($class, $scfg, $storeid, $volname, $size, $running, $snapname) = @_;
     die "cannot resize a snapshot\n" if defined($snapname);
+    return $class->SUPER::volume_resize($scfg, $storeid, $volname, $size, $running)
+        if !_is_subvol($volname);
     my $ds = _dataset($scfg, $volname);
     my $quota = $size ? int($size / 1024) . 'K' : 'none';
     if ($quota ne 'none') {
@@ -226,13 +281,21 @@ sub volume_resize {
 
 sub alloc_image {
     my ($class, $storeid, $scfg, $vmid, $fmt, $name, $size) = @_;
-    die "unsupported format '$fmt'\n" if defined($fmt) && $fmt ne 'subvol';
+    # A given name decides: 'pvesm alloc' without --format passes the default.
+    my $subvol = $name ? _is_subvol($name) : ($fmt // '') eq 'subvol';
+    die "unsupported format '$fmt' for a subvolume\n"
+        if $subvol && ($fmt // '') =~ /^(raw|vmdk)$/;
+    if (!$subvol) {
+        _ensure_guest_dataset($scfg, $vmid);
+        return $class->SUPER::alloc_image($storeid, $scfg, $vmid, $fmt, $name, $size);
+    }
     if (!$name) {
         my $n = 1;
         $n++ while -d $scfg->{path} . "/images/$vmid/subvol-$vmid-disk-$n.subvol";
         $name = "subvol-$vmid-disk-$n.subvol";
     }
-    my $volname = "$vmid/$name";
+    my $share = $name =~ /^share-/;
+    my $volname = $share ? "share/$name" : "$vmid/$name";
     my $ds = _dataset($scfg, $volname);
     my $mountpoint = $class->filesystem_path($scfg, $volname);
     if ($size) { ($size) = $size =~ /^(\d+)$/ or die "invalid size\n"; }
@@ -242,19 +305,41 @@ sub alloc_image {
     # alloc_image receives KiB (volume_resize receives bytes).
     push @args, ('-o', "refquota=${size}K") if $size;
     _run([@args, $ds]);
+    if ($share) {
+        # PVE only hands a new volume to the container that allocates it.
+        my $uid = _root_id('/etc/subuid');
+        my $gid = _root_id('/etc/subgid');
+        if (defined($uid) && defined($gid)) {
+            my ($dir) = $mountpoint =~ m!^(/.*)$!;
+            chown($uid, $gid, $dir) or die "cannot chown $dir: $!\n";
+        }
+    }
     return $volname;
 }
 
 sub free_image {
-    my ($class, $storeid, $scfg, $volname) = @_;
+    my ($class, $storeid, $scfg, $volname, $isBase, $format) = @_;
+    if (!_is_subvol($volname)) {
+        $class->SUPER::free_image($storeid, $scfg, $volname, $isBase, $format);
+        my (undef, undef, $vmid) = $class->parse_volname($volname);
+        my ($ds, $dir) = _guest_dataset($scfg, $vmid);
+        if (-d $dir && !_readdir($dir)) {
+            _run(['destroy', $ds]);
+            rmdir($dir); # zfs may leave the empty mountpoint behind
+        }
+        return undef;
+    }
     my $ds = _dataset($scfg, $volname);
     _run(['destroy', '-r', '-f', $ds]);
     my ($mnt) = $class->filesystem_path($scfg, $volname);
     rmdir($mnt); # the mountpoint zfs may leave behind; only an empty one goes
     # Like the dir storage, leave nothing behind for a vmid without volumes.
     my (undef, undef, $vmid) = $class->parse_volname($volname);
-    my $dir = "$scfg->{path}/images/$vmid";
-    _run(['destroy', $ds =~ s!/[^/]+$!!r]) if -d $dir && !_readdir($dir);
+    my $dir = "$scfg->{path}/" . ($vmid ? "images/$vmid" : 'share');
+    if (-d $dir && !_readdir($dir)) {
+        _run(['destroy', $ds =~ s!/[^/]+$!!r]);
+        rmdir($dir);
+    }
     return undef;
 }
 
@@ -284,10 +369,30 @@ sub _readdir {
     return @e;
 }
 
+# Shared volumes belong to no guest. The base listing would file anything
+# without a container owner under 'images', so they are added here.
+sub list_volumes {
+    my ($class, $storeid, $scfg, $vmid, $content_types) = @_;
+    my $res = $class->SUPER::list_volumes($storeid, $scfg, $vmid, $content_types);
+    return $res if defined($vmid) || !grep { $_ eq 'rootdir' } @$content_types;
+    for my $entry (sort { $a cmp $b } _readdir("$scfg->{path}/share")) {
+        my ($fn) = $entry =~ /^(share-[A-Za-z0-9_.-]+\.subvol)$/ or next;
+        push @$res, {
+            volid   => "$storeid:share/$fn",
+            format  => 'subvol',
+            content => 'rootdir',
+            size    => scalar($class->volume_size_info($scfg, $storeid, "share/$fn")),
+        };
+    }
+    return $res;
+}
+
 sub list_images {
     my ($class, $storeid, $scfg, $vmid, $vollist, $cache) = @_;
     my $dir = $scfg->{path} . '/images';
-    my $res = [];
+    # The image files are listed by the dir code; it cannot size a subvolume.
+    my $files = $class->SUPER::list_images($storeid, $scfg, $vmid, $vollist, $cache);
+    my $res = [grep { !_is_subvol($_->{volid}) } @$files];
     for my $id (sort grep { /^\d+$/ } _readdir($dir)) {
         next if defined($vmid) && $vmid != $id;
         for my $fn (sort grep { /^(subvol|vm)-\d+-disk-\d+\.subvol$/ } _readdir("$dir/$id")) {
@@ -318,6 +423,8 @@ sub list_images {
 # that really is unmounted is reported, never mounted behind PVE's back.
 sub activate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
+    return $class->SUPER::activate_volume($storeid, $scfg, $volname, $snapname, $cache)
+        if !_is_subvol($volname);
     return 1 if defined($snapname);
     my $path = $class->filesystem_path($scfg, $volname);
     die "zfsdir: $path is not mounted - run 'zfs mount -a'\n"
@@ -334,6 +441,9 @@ sub deactivate_volume {
 
 sub volume_snapshot {
     my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    return $class->SUPER::volume_snapshot($scfg, $storeid, $volname, $snap)
+        if !_is_subvol($volname);
+    return 1 if _is_share($volname);
     ($snap) = $snap =~ /^([A-Za-z0-9_-]+)$/ or die "invalid snapshot name\n";
     my $ds = _dataset($scfg, $volname);
     _run(['snapshot', $ds . '@' . $snap]);
@@ -341,7 +451,10 @@ sub volume_snapshot {
 }
 
 sub volume_snapshot_delete {
-    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    my ($class, $scfg, $storeid, $volname, $snap, $running) = @_;
+    return $class->SUPER::volume_snapshot_delete($scfg, $storeid, $volname, $snap, $running)
+        if !_is_subvol($volname);
+    return 1 if _is_share($volname);
     ($snap) = $snap =~ /^([A-Za-z0-9_-]+)$/ or die "invalid snapshot name\n";
     my $ds = _dataset($scfg, $volname);
     _run(['destroy', $ds . '@' . $snap]);
@@ -350,6 +463,9 @@ sub volume_snapshot_delete {
 
 sub volume_snapshot_rollback {
     my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    return $class->SUPER::volume_snapshot_rollback($scfg, $storeid, $volname, $snap)
+        if !_is_subvol($volname);
+    return 1 if _is_share($volname);
     ($snap) = $snap =~ /^([A-Za-z0-9_-]+)$/ or die "invalid snapshot name\n";
     my $ds = _dataset($scfg, $volname);
     _run(['rollback', '-r', $ds . '@' . $snap]);
@@ -358,6 +474,8 @@ sub volume_snapshot_rollback {
 
 sub volume_snapshot_info {
     my ($class, $scfg, $storeid, $volname) = @_;
+    return $class->SUPER::volume_snapshot_info($scfg, $storeid, $volname)
+        if !_is_subvol($volname);
     my $ds = _dataset($scfg, $volname);
     my $out = _run(['list', '-Hp', '-t', 'snapshot', '-o', 'name,used,creation', '-r', $ds]);
     my $res = {};
@@ -373,12 +491,18 @@ sub volume_snapshot_info {
 
 sub volume_rollback_is_possible {
     my ($class, $scfg, $storeid, $volname, $snap, $cache) = @_;
+    return $class->SUPER::volume_rollback_is_possible($scfg, $storeid, $volname, $snap, $cache)
+        if !_is_subvol($volname);
+    return 1 if _is_share($volname);
     my $info = $class->volume_snapshot_info($scfg, $storeid, $volname);
     return defined($info->{$snap}) ? 1 : 0;
 }
 
 sub volume_has_feature {
     my ($class, $scfg, $feature, $storeid, $volname, $snapname, $running, $opts) = @_;
+    return $class->SUPER::volume_has_feature(
+        $scfg, $feature, $storeid, $volname, $snapname, $running, $opts)
+        if !_is_subvol($volname);
     my $features = {
         snapshot   => { current => 1, snap => 1 },
         rollback   => { current => 1, snap => 1 },

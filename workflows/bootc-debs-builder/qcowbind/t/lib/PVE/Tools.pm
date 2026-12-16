@@ -105,6 +105,9 @@ sub run_command {
             return 1;
         }
         if ($op eq 'list') {
+            # A guest dataset exists only once it was created.
+            die "cannot open '$ds': dataset does not exist\n"
+                if $ds =~ m{/images/\d+$} && !$STATE->{zfs_mountpoints}{$ds};
             $emit->("$ds\@s1 4096 1700000000\n");
             return 1;
         }

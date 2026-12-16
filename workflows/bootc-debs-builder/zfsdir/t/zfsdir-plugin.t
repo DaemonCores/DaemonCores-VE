@@ -60,7 +60,29 @@ my $name2 = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 0);
 is($name2, '121/subvol-121-disk-2.subvol', 'the next free slot follows');
 unlike(last_call(), qr/refquota/, 'no size means no quota');
 
-dies_like(sub { $C->alloc_image('DATA', $scfg, 121, 'raw', undef, 0) }, qr/unsupported format/, 'raw is refused');
+dies_like(sub { $C->alloc_image('DATA', $scfg, 121, 'raw', 'subvol-121-disk-9.subvol', 0) },
+    qr/unsupported format/, 'raw is refused');
+
+# Shared volumes: no owner, outside every container snapshot.
+is($C->alloc_image('DATA', $scfg, 121, 'subvol', 'share-lib.subvol', 1024), 'share/share-lib.subvol',
+    'a share has no owning guest');
+is(($C->parse_volname('share/share-lib.subvol'))[2], 0, 'no vmid to destroy it with');
+my $calls = @{ PVE::Tools::test_state()->{commands} };
+$C->volume_snapshot($scfg, 'DATA', 'share/share-lib.subvol', 's1');
+$C->volume_snapshot_rollback($scfg, 'DATA', 'share/share-lib.subvol', 's1');
+is(scalar @{ PVE::Tools::test_state()->{commands} }, $calls, 'a CT snapshot leaves a share alone');
+
+is_deeply([ map { "@$_{qw(volid content)}" }
+        @{ $C->list_volumes('DATA', $scfg, undef, ['rootdir']) } ],
+    ['DATA:share/share-lib.subvol rootdir'], 'a share is listed with the CT volumes');
+
+# VM disks: image files of the dir code, inside one dataset per VM.
+is($C->alloc_image('DATA', $scfg, 150, 'qcow2', undef, 1024), '150/vm-150-disk-0.qcow2',
+    'a VM disk is an image file');
+ok((grep { "@$_" =~ m{create -p -o mountpoint=\S+/images/150 DATA/vm-disks/images/150$} }
+        @{ PVE::Tools::test_state()->{commands} }), 'one dataset is created for the VM');
+$C->free_image('DATA', $scfg, '150/vm-150-disk-0.qcow2');
+like(last_call(), qr{destroy DATA/vm-disks/images/150$}, 'the empty guest dataset goes with its last disk');
 
 # --------------------------------------------------------------------- sizes ---
 is($C->volume_size_info($scfg, 'DATA', '121/subvol-121-disk-1.subvol'), 4294967296,

@@ -28,6 +28,9 @@ sub parse_volname {
     } elsif ($volname =~ m!^snippets/([^/]+)$!) {
         return ('snippets', $1, undef, undef, undef, undef, 'raw');
     }
+    if ($volname =~ m!^(\d+)/(vm-\d+-disk-\d+\.(raw|qcow2|vmdk))$!) {
+        return ('images', $2, $1, undef, undef, 0, $3);
+    }
     die "unable to parse directory volume name '$volname'\n";
 }
 
@@ -40,6 +43,24 @@ sub filesystem_path {
     );
     return "$scfg->{path}/$sub{$vtype}/$name";
 }
+
+# Image files, as the dir layout names them: <path>/images/<vmid>/<name>.
+sub alloc_image {
+    my ($class, $storeid, $scfg, $vmid, $fmt, $name, $size) = @_;
+    $name //= "vm-$vmid-disk-0.$fmt";
+    mkdir "$scfg->{path}/images/$vmid";
+    open(my $fh, '>', "$scfg->{path}/images/$vmid/$name") or die "alloc: $!";
+    close($fh);
+    return "$vmid/$name";
+}
+
+sub free_image {
+    my ($class, $storeid, $scfg, $volname) = @_;
+    unlink "$scfg->{path}/images/$volname";
+    return undef;
+}
+
+sub list_images { return []; }
 
 sub volume_size_info {
     my ($class, $scfg, $storeid, $volname, $timeout) = @_;
