@@ -64,6 +64,8 @@ REGISTRY=""
 WORKDIR=""
 PROMOTE=0
 NO_TEST=0
+# Host ports to publish elsewhere, "HOST=NEW" words (--remap-port, repeatable).
+PORT_REMAP="${COMPOSE2BOOTC_PORT_REMAP:-}"
 # Owner rule 2026-11-28 (ticket L66): services run as a normal user by
 # default, rootless; --root restores the historical rootful units.
 # The account name and password are asked once per stack, then reused.
@@ -175,6 +177,9 @@ OPTIONS
                      even for an existing rootful stack
   --promote          on a passing test, retag the image to --registry (CI/timer mode)
   --no-test          skip the healthcheck smoke test (promote without gating)
+  --remap-port H=N   (or env COMPOSE2BOOTC_PORT_REMAP="H=N ...") publish the compose host port H on N instead (repeatable); frees
+                     a port the guest itself needs, e.g. --remap-port 22=2222
+                     keeps the guest sshd on 22 while the stack uses 2222
   --dry-run          generate the context only; do not build (alias: generate)
   --keep             keep the build context after a successful build
   -v, --verbose      verbose logging
@@ -447,6 +452,20 @@ def resolve_publish(p, envm):
     if "${" in resolved:
         sys.exit(f"publish port '{p}': nested/unsupported placeholder")
     return resolved.strip(chr(34))
+
+def remap_publish(p):
+    # --remap-port HOST=NEW: publish a compose host port elsewhere. Only the host
+    # side of "[ip:]host:container[/proto]" changes; a bare container port, a
+    # range or any other host port is left alone.
+    table = dict(w.split("=", 1) for w in os.environ.get("C2B_PORT_REMAP", "").split())
+    if not table:
+        return p
+    spec, sep, proto = p.partition("/")
+    parts = spec.split(":")
+    if len(parts) < 2 or parts[-2] not in table:
+        return p
+    parts[-2] = table[parts[-2]]
+    return ":".join(parts) + sep + proto
 
 def parse_healthcheck(hc):
     if not hc:
@@ -1179,7 +1198,7 @@ for svc, spec in services.items():
             # historical output for already-deployed stacks.
             lines.append(f"PublishPort={resolve_publish(str(p), _envm)}")
             continue
-        lines.append(f"PublishPort={resolve_publish(p, _envm)}")
+        lines.append(f"PublishPort={remap_publish(resolve_publish(p, _envm))}")
     if not compat:
         for _label in label_pairs(spec.get("labels")):
             lines.append(f"Label={_label}")
@@ -1639,7 +1658,7 @@ print(json.dumps({"stack": stack, "network": network,
                   "networks": len(network_units),
                   "docker_sockets": len(docker_sockets)}))
 PYEOF
-  python3 "${py}" "${compose}" "${stack}" "${base}" "${ctx}" \
+  C2B_PORT_REMAP="${PORT_REMAP}" python3 "${py}" "${compose}" "${stack}" "${base}" "${ctx}" \
     "${FHS_VAR_PREFIX}" "${run_as}" "${run_uid}" "${run_rev}" "${compat}" \
     "${stack_existing}" "${COMPAT_EXPLICIT}" "${GUEST_CONF_ROOT}"
 }
@@ -2348,6 +2367,10 @@ do_install_timer() {
   else
     flags="--root --no-compat"
   fi
+  local _remap
+  for _remap in ${PORT_REMAP}; do
+    flags="${flags} --remap-port ${_remap}"
+  done
   save_mode "${stack}"
   mkdir -p "${CONF_ROOT}"
   if [ -f "${CONF_ROOT}/${stack}.env" ]; then
@@ -2356,6 +2379,9 @@ do_install_timer() {
     # rebuilds in the stack's resolved mode.
     if ! grep -q '^C2B_FLAGS=' "${CONF_ROOT}/${stack}.env"; then
       printf '\nC2B_FLAGS=%s\n' "${flags}" >>"${CONF_ROOT}/${stack}.env"
+    elif [ -n "${PORT_REMAP}" ] && ! grep -q -- "^C2B_FLAGS=.*--remap-port" "${CONF_ROOT}/${stack}.env"; then
+      # Port remaps given on this run join the stored flags (nothing else changes).
+      sed -i "s|^C2B_FLAGS=.*|& ${flags#"${flags%%--remap-port*}"}|" "${CONF_ROOT}/${stack}.env"
     fi
     info "keeping existing ${CONF_ROOT}/${stack}.env (not overwritten)"
   else
@@ -2417,7 +2443,7 @@ services:
     cpus: "1.5"
     group_add: ["989", "990"]
     runtime: crun
-    ports: ["8080:8080", "${SELFTEST_BIND:-127.0.0.1}:8081:8080"]
+    ports: ["8080:8080", "${SELFTEST_BIND:-127.0.0.1}:8081:8080", "22:2222"]
     environment:
       WHOAMI_NAME: daemoncores
       WHOAMI_SECRET: ${WHOAMI_SECRET}
@@ -2508,6 +2534,7 @@ YML
   # shellcheck disable=SC2064
   trap "rm -rf '${ctx}' '${ex}'" RETURN
   info "selftest: transpiling embedded example"
+  PORT_REMAP="22=2200"
   render_context "${ex}" "whoami-stack" "${DEFAULT_BASE}" "${ctx}" \
     "app" "1500" "selftestrev" >/dev/null
   local rctx="${ctx}/root-mode"
@@ -2666,6 +2693,12 @@ SH
   check "${udir}/whoami.container" \
     "PublishPort=127.0.0.1:8081:8080" \
     "publish port default (VAR:-default) drops the operator"
+  check "${udir}/whoami.container" \
+    "PublishPort=2200:2222" "--remap-port 22=2200 -> host side only"
+  if grep -q "PublishPort=22:2222" "${udir}/whoami.container"; then
+    warn "  UNEXPECTED: remapped host port 22 still published"
+    ok=0
+  fi
   check "${udir}/redis.container" \
     "Volume=/var/lib/${PROG}/whoami-stack/redis/" "volume host data under /var"
   check "${ctx}/RELOCATIONS.txt" "/config" "non-FHS /config detected"
@@ -3087,6 +3120,12 @@ parse_flags() {
       --no-test)
         NO_TEST=1
         shift
+        ;;
+      --remap-port)
+        [[ "${2:-}" =~ ^[0-9]+=[0-9]+$ ]] \
+          || die "--remap-port expects HOST=NEW (two port numbers), got: ${2:-}"
+        PORT_REMAP+="${PORT_REMAP:+ }$2"
+        shift 2
         ;;
       -v | --verbose)
         VERBOSE=1
