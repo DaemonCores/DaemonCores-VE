@@ -87,6 +87,12 @@ is_deeply([ map { $_->{vmid} } @{ $C->list_volumes('DATA', $scfg, undef, ['rootd
 is_deeply([ map { $_->{volid} } @{ $C->list_volumes('DATA', $scfg, 140, ['rootdir']) } ], [],
     'a listing filtered by guest never carries the share, so no guest cleanup can free it');
 is(($C->parse_volname('share/share-lib.subvol'))[2], 0, 'the share still has no owner');
+PVE::Storage::Custom::ZfsDirPlugin::_ensure_dirs($scfg->{path});
+ok(-d "$tmp/vm-disks/dump" && -d "$tmp/vm-disks/template/cache",
+    'activation creates the plain-file subdirs a first vzdump needs');
+is($C->filesystem_path($scfg, '121/subvol-121-disk-1.subvol', 'vzdump'),
+    "$tmp/vm-disks/images/121/subvol-121-disk-1.subvol/.zfs/snapshot/vzdump",
+    'a snapshot path is the .zfs one ZFS on Linux resolves');
 unlink("$tmp/pve/nodes/n2/lxc/140.conf", "$tmp/pve/nodes/n1/lxc/141.conf");
 ok(!exists $C->list_volumes('DATA', $scfg, undef, ['rootdir'])->[0]{vmid}, 'an unused share has no guest');
 delete $ENV{ZFSDIR_CLUSTER_DIR};

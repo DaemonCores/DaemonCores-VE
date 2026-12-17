@@ -29,6 +29,7 @@ package PVE::Storage::Custom::ZfsDirPlugin;
 use strict;
 use warnings;
 
+use File::Path qw(make_path);
 use PVE::Tools qw(run_command);
 use PVE::Storage::Plugin;
 
@@ -222,7 +223,11 @@ sub filesystem_path {
         return $class->SUPER::filesystem_path($scfg, $volname, $snapname);
     }
     my $path = $scfg->{path} . ($vmid ? "/images/$vmid/" : '/share/') . $name;
-    $path .= '@' . $snapname if defined($snapname);
+    # OpenZFS on Linux does not resolve the Solaris "<dataset>@<snap>" form: a
+    # snapshot is reachable only through the hidden .zfs directory (snapdir=
+    # hidden keeps it out of ls but it stays traversable). vzdump's snapshot
+    # mode reads a container's volumes through this path.
+    $path .= '/.zfs/snapshot/' . $snapname if defined($snapname);
     # PVE core reads owner and type from the list form.
     # Owner 0 (nobody) for a shared volume: PVE compares it to the guest's vmid.
     return wantarray ? ($path, $vmid, $vtype) : $path;
@@ -560,6 +565,20 @@ sub status {
     return ($res->{total}, $res->{avail}, $res->{used}, 1);
 }
 
+# The plain-file part of the dir layout (backup archives, templates, isos,
+# snippets) lives in subdirectories, not datasets. A dir storage gets them
+# from its package; a freshly registered zfsdir creates them itself, or the
+# first vzdump dies writing into a missing dump/.
+sub _ensure_dirs {
+    my ($path) = @_;
+    return if !defined($path) || !-d $path;
+    for my $d (qw(images dump private snippets template/iso template/cache)) {
+        my $p = "$path/$d";
+        next if -d $p;
+        eval { make_path($p) } or warn "zfsdir: cannot create $p: $@\n";
+    }
+}
+
 sub activate_storage {
     my ($class, $storeid, $scfg, $cache) = @_;
     my $path = $scfg->{path};
@@ -571,6 +590,7 @@ sub activate_storage {
         outfunc => sub { $fstype .= $_[0] });
     $fstype =~ s/\s+//g;
     die "storage '$storeid': no ZFS filesystem dataset at its zfsroot\n" if $fstype ne 'filesystem';
+    _ensure_dirs($path);
     # No mount here: this hook also runs from the lxc-start pre-start hook,
     # whose AppArmor profile forbids mounting a ZFS filesystem (denied with
     # flags "rw, noatime" for every volume). Datasets are mounted when they
