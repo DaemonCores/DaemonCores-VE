@@ -272,7 +272,7 @@ need() {
 #######################################
 require_python() {
   need python3 python3
-  python3 -c 'import yaml' 2>/dev/null \
+  python3 -I -c 'import yaml' 2>/dev/null \
     || die "python3 PyYAML missing. Install with: apt install -y python3-yaml"
 }
 
@@ -1658,7 +1658,7 @@ print(json.dumps({"stack": stack, "network": network,
                   "networks": len(network_units),
                   "docker_sockets": len(docker_sockets)}))
 PYEOF
-  C2B_PORT_REMAP="${PORT_REMAP}" python3 "${py}" "${compose}" "${stack}" "${base}" "${ctx}" \
+  C2B_PORT_REMAP="${PORT_REMAP}" python3 -I "${py}" "${compose}" "${stack}" "${base}" "${ctx}" \
     "${FHS_VAR_PREFIX}" "${run_as}" "${run_uid}" "${run_rev}" "${compat}" \
     "${stack_existing}" "${COMPAT_EXPLICIT}" "${GUEST_CONF_ROOT}"
 }
@@ -1937,14 +1937,14 @@ do_generate() {
   dbg "summary: ${summary}"
   local nsvc nreloc
   nsvc="$(
-    python3 -c 'import json,sys;print(len(json.load(sys.stdin)["services"]))' \
+    python3 -I -c 'import json,sys;print(len(json.load(sys.stdin)["services"]))' \
       <<<"${summary}"
   )"
   nreloc="$(printf '%s' "${summary}" \
-    | python3 -c 'import json,sys;print(json.load(sys.stdin)["relocations"])')"
+    | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["relocations"])')"
   local msg="generated ${nsvc} service unit(s); "
   msg+="${nreloc} non-FHS path(s) relocated (see RELOCATIONS.txt)"
-  msg+=", $(printf '%s' "${summary}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["shared_binds"])') shared volume bind(s) (see SHARED-VOLUMES.txt)"
+  msg+=", $(printf '%s' "${summary}" | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["shared_binds"])') shared volume bind(s) (see SHARED-VOLUMES.txt)"
   info "${msg}"
   CTX_OUT="${ctx}"
   STACK_OUT="${stack}"
@@ -2060,7 +2060,7 @@ do_test() {
   : >"${tmp}/ids"
   local -a _units
   # Dependency order, as systemd would start them (After=<unit>.service).
-  mapfile -t _units < <(find "${tmp}" -name '*.container' | python3 -c '
+  mapfile -t _units < <(find "${tmp}" -name '*.container' | python3 -I -c '
 import os, re, sys
 files = {os.path.basename(f)[:-len(".container")]: f for f in sys.stdin.read().split()}
 done = []
@@ -2210,7 +2210,7 @@ print("\n".join(files[n] for n in done))
     local _word
     while IFS= read -r -d '' _word; do
       _cmd+=("${_word}")
-    done < <(sed -n 's/^Exec=//p' "${f}" | head -1 | python3 -c \
+    done < <(sed -n 's/^Exec=//p' "${f}" | head -1 | python3 -I -c \
       'import shlex,sys; sys.stdout.write("".join(a.replace("$$","$")+"\0" for a in shlex.split(sys.stdin.read())))')
     hc="${hc//'$$'/'$'}"
     for _v in ${_vols}; do
@@ -2227,7 +2227,7 @@ print("\n".join(files[n] for n in done))
           # No user session exists at build time. Bind a socket nobody
           # serves: the container can start, no engine is exposed to it.
           if [ ! -S "${_h}" ]; then
-            python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${tmp}/podman.sock"
+            python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${tmp}/podman.sock"
             info "  ${svc}: engine socket absent at build time; its API is NOT tested"
             _v="${tmp}/podman.sock:${_v#*:}"
           fi ;;
