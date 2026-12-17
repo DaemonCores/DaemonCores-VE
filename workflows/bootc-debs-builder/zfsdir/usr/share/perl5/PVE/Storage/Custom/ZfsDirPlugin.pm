@@ -301,7 +301,8 @@ sub alloc_image {
     if ($size) { ($size) = $size =~ /^(\d+)$/ or die "invalid size\n"; }
     # -p: the intermediate <zfsroot>/images[/<vmid>] datasets do not exist on a
     # fresh storage and zfs refuses to create a child without its parent.
-    my @args = ('create', '-p', '-o', "mountpoint=$mountpoint");
+    my @args = ('create', '-p', '-o', "mountpoint=$mountpoint",
+        '-o', 'acltype=posixacl', '-o', 'xattr=sa');
     # alloc_image receives KiB (volume_resize receives bytes).
     push @args, ('-o', "refquota=${size}K") if $size;
     _run([@args, $ds]);
@@ -371,18 +372,47 @@ sub _readdir {
 
 # Shared volumes belong to no guest. The base listing would file anything
 # without a container owner under 'images', so they are added here.
+# Guests whose config mounts the volume $volid, lowest id first. Read from the
+# cluster-wide container configs, so a share used on another node is found too.
+# Only metadata for the listing: the volume stays ownerless (see parse_volname),
+# which is what keeps it out of any guest's destroy.
+sub _share_users {
+    my ($volid) = @_;
+    my $root = $ENV{ZFSDIR_CLUSTER_DIR} // '/etc/pve';
+    my %users;
+    for my $node (_readdir("$root/nodes")) {
+        for my $cf (grep { /^\d+\.conf$/ } _readdir("$root/nodes/$node/lxc")) {
+            open(my $fh, '<', "$root/nodes/$node/lxc/$cf") or next;
+            while (my $line = <$fh>) {
+                last if $line =~ /^\[/;    # snapshot sections are not the current config
+                $users{ $cf =~ s/\.conf$//r } = 1
+                    if $line =~ /^mp\d+:\s*\Q$volid\E(?:,|\s*$)/;
+            }
+            close($fh);
+        }
+    }
+    return sort { $a <=> $b } keys %users;
+}
+
 sub list_volumes {
     my ($class, $storeid, $scfg, $vmid, $content_types) = @_;
     my $res = $class->SUPER::list_volumes($storeid, $scfg, $vmid, $content_types);
     return $res if defined($vmid) || !grep { $_ eq 'rootdir' } @$content_types;
     for my $entry (sort { $a cmp $b } _readdir("$scfg->{path}/share")) {
         my ($fn) = $entry =~ /^(share-[A-Za-z0-9_.-]+\.subvol)$/ or next;
-        push @$res, {
-            volid   => "$storeid:share/$fn",
+        my $volid = "$storeid:share/$fn";
+        my $item = {
+            volid   => $volid,
             format  => 'subvol',
             content => 'rootdir',
             size    => scalar($class->volume_size_info($scfg, $storeid, "share/$fn")),
         };
+        # Shown as the owner in the volume list. Only the unfiltered listing
+        # carries it: a listing filtered by guest is what PVE frees volumes
+        # from, and a share must never be among them.
+        my ($user) = _share_users($volid);
+        $item->{vmid} = int($user) if defined($user);
+        push @$res, $item;
     }
     return $res;
 }

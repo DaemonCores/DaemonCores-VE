@@ -52,7 +52,7 @@ dies_like(sub { $C->parse_volname('121/other.raw') }, qr/unable to parse/, 'a fo
 # --------------------------------------------------------------- allocation ---
 my $name = $C->alloc_image('DATA', $scfg, 121, 'subvol', undef, 4 * 1024 * 1024);    # KiB, as PVE passes it
 is($name, '121/subvol-121-disk-1.subvol', 'the first free disk slot is named');
-like(last_call(), qr{create -p -o mountpoint=$tmp/vm-disks/images/121/subvol-121-disk-1\.subvol -o refquota=4194304K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$},
+like(last_call(), qr{create -p -o mountpoint=$tmp/vm-disks/images/121/subvol-121-disk-1\.subvol -o acltype=posixacl -o xattr=sa -o refquota=4194304K DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$},
     'the dataset is created at the volume path with its quota');
 ok(-d "$tmp/vm-disks/images/121/subvol-121-disk-1.subvol", 'the mountpoint exists after creation');
 
@@ -75,6 +75,25 @@ is(scalar @{ PVE::Tools::test_state()->{commands} }, $calls, 'a CT snapshot leav
 is_deeply([ map { "@$_{qw(volid content)}" }
         @{ $C->list_volumes('DATA', $scfg, undef, ['rootdir']) } ],
     ['DATA:share/share-lib.subvol rootdir'], 'a share is listed with the CT volumes');
+
+# The volume list shows which guest mounts a share, without giving it an owner.
+make_path("$tmp/pve/nodes/n1/lxc", "$tmp/pve/nodes/n2/lxc");
+$ENV{ZFSDIR_CLUSTER_DIR} = "$tmp/pve";
+sub conf { my ($n, $id, $body) = @_; open(my $f, '>', "$tmp/pve/nodes/$n/lxc/$id.conf") or die $!; print $f $body; close($f); }
+conf('n1', 141, "mp0: DATA:share/share-lib.subvol,mp=/lib\n[snap]\nmp0: DATA:share/share-other.subvol,mp=/x\n");
+conf('n2', 140, "arch: amd64\nmp3: DATA:share/share-lib.subvol,mp=/lib\n");
+is_deeply([ map { $_->{vmid} } @{ $C->list_volumes('DATA', $scfg, undef, ['rootdir']) } ], [140],
+    'the share lists the lowest guest that mounts it, from any node');
+is_deeply([ map { $_->{volid} } @{ $C->list_volumes('DATA', $scfg, 140, ['rootdir']) } ], [],
+    'a listing filtered by guest never carries the share, so no guest cleanup can free it');
+is(($C->parse_volname('share/share-lib.subvol'))[2], 0, 'the share still has no owner');
+unlink("$tmp/pve/nodes/n2/lxc/140.conf", "$tmp/pve/nodes/n1/lxc/141.conf");
+ok(!exists $C->list_volumes('DATA', $scfg, undef, ['rootdir'])->[0]{vmid}, 'an unused share has no guest');
+delete $ENV{ZFSDIR_CLUSTER_DIR};
+
+$C->alloc_image('DATA', $scfg, 121, 'subvol', 'subvol-121-disk-9.subvol', 1024);
+like(last_call(), qr/-o acltype=posixacl -o xattr=sa/, 'a CT volume keeps POSIX ACLs, as PVE subvolumes do');
+$C->free_image('DATA', $scfg, '121/subvol-121-disk-9.subvol');
 
 # VM disks: image files of the dir code, inside one dataset per VM.
 is($C->alloc_image('DATA', $scfg, 150, 'qcow2', undef, 1024), '150/vm-150-disk-0.qcow2',
