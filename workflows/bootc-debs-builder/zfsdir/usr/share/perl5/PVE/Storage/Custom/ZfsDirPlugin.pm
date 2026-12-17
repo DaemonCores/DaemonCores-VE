@@ -559,10 +559,24 @@ sub status {
     my ($class, $storeid, $scfg, $cache) = @_;
     my $path = $scfg->{path};
     die "storage definition has no path\n" if !$path;
-    # PVE::Tools::df is not in @EXPORT_OK: call it fully qualified.
-    my $res = PVE::Tools::df($path, 2) // die "cannot stat the filesystem of $path\n";
-    # PVE::Storage::storage_info expects a LIST (total, avail, used, active).
-    return ($res->{total}, $res->{avail}, $res->{used}, 1);
+    my ($used, $avail);
+    my $ok = eval {
+        my $root = _root($scfg);
+        for my $pair (['used', \$used], ['avail', \$avail]) {
+            my $v = '';
+            run_command([_zfs(), 'get', '-Hp', '-o', 'value', $pair->[0], $root],
+                outfunc => sub { $v .= $_[0] });
+            $v =~ s/\s+//g;
+            die "not a byte count: $v\n" if $v !~ /^\d+$/;
+            ${ $pair->[1] } = $v;
+        }
+        1;
+    };
+    if (!$ok) {
+        my $res = PVE::Tools::df($path, 2) // die "cannot stat the filesystem of $path\n";
+        ($used, $avail) = ($res->{used}, $res->{avail});
+    }
+    return ($used + $avail, $avail, $used, 1);
 }
 
 # The plain-file part of the dir layout (backup archives, templates, isos,

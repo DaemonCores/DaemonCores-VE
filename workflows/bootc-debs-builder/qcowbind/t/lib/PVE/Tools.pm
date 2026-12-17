@@ -77,6 +77,7 @@ sub run_command {
             $emit->('filesystem') if $prop eq 'type';
             $emit->('yes') if $prop eq 'mounted';
             $emit->($STATE->{zfs_used} // '1234567') if $prop eq 'used';
+            $emit->($STATE->{zfs_avail} // '9876543') if $prop eq 'avail';
             if ($prop eq 'refquota,used') {    # one call per output line, bytes
                 my $q = $STATE->{zfs_quota}{$ds} // 0;
                 $emit->($q =~ /^(\d+)K$/ ? $1 * 1024 : 0);

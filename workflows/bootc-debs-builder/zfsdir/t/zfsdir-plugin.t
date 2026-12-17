@@ -163,7 +163,12 @@ ok($C->volume_has_feature($scfg, 'rollback', 'DATA', '121/subvol-121-disk-1.subv
 $C->free_image('DATA', $scfg, '121/subvol-121-disk-1.subvol');
 like(last_call(), qr{destroy -r -f DATA/vm-disks/images/121/subvol-121-disk-1\.subvol$}, 'destroy is recursive');
 
+$state->{zfs_used} = 400 * 1024 * 1024 * 1024;
+$state->{zfs_avail} = 200 * 1024 * 1024 * 1024;
 my ($total, $avail, $used, $active) = $C->status('DATA', $scfg);
-ok($total > 0 && $active, 'status returns the (total, avail, used, active) list PVE expects');
+is($used, 400 * 1024 * 1024 * 1024, 'status reports what the dataset holds, not df of its mountpoint');
+is($avail, 200 * 1024 * 1024 * 1024, 'status reports the space the dataset can still grow by');
+is($total, 600 * 1024 * 1024 * 1024, 'total = used + avail');
+ok($active, 'status returns the (total, avail, used, active) list PVE expects');
 
 done_testing();
